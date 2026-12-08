@@ -1,4 +1,21 @@
-# lxpt floor and relay cores v1.5
+# lxpt floor and relay cores v1.6
+
+**v1.6** (lxpt 0.7.0) brings the cores to the talk-path contract's protocol
+rules. It adds no message and changes no byte here; the one wire change of
+the release, Codec2 single-loss redundancy, is a payload length in
+[wire-v1.md](wire-v1.md) (decision 20).
+- **Settings** (choice 33): the floor's and relay's timers and bounds are
+  settings with today's values as defaults, checked when built: the remote
+  hold must cover the claim retry and exceed the settle cap (section 3.1).
+  No default changes.
+- **Late-entry refresh** (choice 32): a client SUB with an unchanged list
+  gets the CLAIM and a TALKING of each live spurt on its voice channels, at
+  most every 250 ms per leg (section 5.4); a listener that cannot play a
+  FRAME re-sends its SUB (section 5.7, `needs_refresh`).
+- **Admission by measured occupancy** (choice 34): a relay given carriers'
+  occupancy refuses a new claim on a carrier above its threshold with BUSY
+  `rate_limited` and no holder (section 5.3). No input, or the default
+  threshold, admits as before.
 
 **v1.5** (lxpt 0.6.0) tells a talker about a listener who joins during its spurt.
 A key-up that came before the listener's SUB reached the relay got a GRANT
@@ -1221,16 +1238,16 @@ rule open or a rule failed the gate, v1 chose:
     guess one. **Not exempt:** Emergency claims are refused like any other;
     whether they should pass a full carrier is left to the contract. A
     phone-hosted relay has no occupancy source and stays at no input. **Cost:**
-    in C++, 20 B and a counter.
+    in C++, the occupancy per carrier and a counter, `sizeof(Relay<>)` 72,608
+    to 72,640 B.
 
 ## 9. Not in v1
 
-Open after v1.4 (lateness by media time at the relay and resume on schedule
-are v1.2's, choices 27 and 28; the repeat RELEASE is v1.3's, choice 29; the
-Open after v1.5 (lateness by media time at the relay and resume on schedule
+Open after v1.6 (lateness by media time at the relay and resume on schedule
 are v1.2's, choices 27 and 28; the repeat RELEASE is v1.3's, choice 29; the
 stale CLAIM's age check is v1.4's, choice 30; the late listener's GRANT is
-v1.5's, choice 31):
+v1.5's, choice 31; the refresh, the settings and admission by occupancy are
+v1.6's, choices 32-34):
 
 - **The floor-lost bound's 5 s minimum** (`LOST_MIN_MS`). A lost spurt now
   resumes only on schedule, but still only within 2 s of its loss, and a

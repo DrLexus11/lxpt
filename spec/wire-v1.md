@@ -288,7 +288,9 @@ one it played (0 at the spurt's start). On a FRAME the floor passes for play
    missing FRAME; decoding it after the concealment is allowed, not required.
 
 Then `next = seq + 1`. Seq 0's zero half is never decoded, since seq 0 is
-never `next + 1`.
+never `next + 1`. The repair comes one FRAME late, with the FRAME after the
+lost one, so a listener that wants it holds one FRAME more before playing
+(a 2-FRAME prebuffer); one that plays on arrival conceals the loss instead.
 
 The fixture pins the checks with the setting on (`codec_payloads` entries
 with `redundancy`), the encoder (`codec_redundant`) and the split

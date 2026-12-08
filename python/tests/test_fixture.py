@@ -324,5 +324,16 @@ class CodecPayloads(unittest.TestCase):
             record("codec_split/" + v["name"], got)
 
 
+class Version(unittest.TestCase):
+    def test_one_version_in_every_core(self):
+        import re
+        import lxpt
+        py = re.search(r'^version = "([^"]+)"', (ROOT / "python" / "pyproject.toml").read_text(), re.M).group(1)
+        kt = re.search(r'version = "([^"]+)-SNAPSHOT"', (ROOT / "kotlin" / "build.gradle.kts").read_text()).group(1)
+        hpp = (ROOT / "cpp" / "include" / "lxpt" / "lxpt.hpp").read_text()
+        cpp = re.search(r'#define LXPT_VERSION "([^"]+)"', hpp).group(1)
+        self.assertEqual({lxpt.__version__, py, kt, cpp}, {lxpt.__version__})
+
+
 if __name__ == "__main__":
     unittest.main()

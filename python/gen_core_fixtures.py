@@ -455,7 +455,8 @@ def build_floor():
                  "their defaults) over Counters of 'talkers' entries, then runs its steps in order: 'do' "
                  "names the event, 'at' is the clock in ms, the other fields are its inputs (byte fields as hex). "
                  "'expect' is every line the step produced: the floor actions in order, then 'forward'/'drop' for a "
-                 "frame and 'new'/'seen' for a release, then 'holder <who>/<spurt>' or 'holder -'. "
+                 "frame, 'new'/'seen' for a release and 'refresh yes|no' for needs_refresh (v1.6), then "
+                 "'holder <who>/<spurt>' or 'holder -'. "
                  "'settings_checks': FloorSettings built from 'settings' over the defaults, and the verdict: 'ok', or "
                  "the code of the refusal ('range' or 'coupling')."),
         "version": 1,
@@ -1031,7 +1032,8 @@ def relay_scenarios():
     ble1 = (0, C(1, m_sub([("deniz", "ops", "voice")], "ble")))
     sc("occupancy_refused_above_threshold", "a new claim is refused at once with BUSY rate_limited and no holder "
        "when a carrier it would use (the claimer's leg's, or a voice leg's on the channel) reads above the "
-       "threshold, 701 against 700 here (the host hands a refused claim in no further); counted, not charged to the leg's rate budget, and no holder's CLAIM "
+       "threshold, 701 against 700 here (the host hands a refused claim in no further); counted, not charged to "
+       "the leg's rate budget, and no holder's CLAIM "
        "even while a spurt is live (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 701))]
         + [(10, A(0, m_claim("ayse", 1))), (10, counts), (20, occ("ble", 650))]
         + claim_steps(30, 0, m_claim("ayse", 1)) + [(30, T()), (40, occ("ble", 900)),
@@ -1150,8 +1152,9 @@ def build_relay():
                  "Python reference; every value is a TEST value and every signature a filler (the host verifies "
                  "before the core sees a CLAIM or RELEASE). Each scenario builds one Relay (relay_hash, limits, "
                  "talk_limit_s, and 'settings' if present: the RelaySettings and FloorSettings fields it sets, the "
-                 "rest at their defaults) and runs its steps in order: 'do' is admit, client, peer, tick, leg_down, peer_up, "
-                 "peer_rtt or peer_down; 'at' is the clock in ms; 'hex' the bytes received; 'rx' when they were "
+                 "rest at their defaults) and runs its steps in order: 'do' is admit, client, peer, tick, leg_down, "
+                 "peer_up, peer_rtt, peer_down, occupancy ('carrier' and 'permille', null clearing it; v1.6) or counts "
+                 "(the line 'counts <name>=<n> ...', the relay's counters in a fixed order; v1.6); 'at' is the clock in ms; 'hex' the bytes received; 'rx' when they were "
                  "received if not 'at'. 'expect' is every line the step produced, in order: 'admit ok|no' for an "
                  "admit, 'send c<leg>|p<peer> <hex>' and 'note <channel tag> <floor action>'. Scenarios named "
                  "sim_R<n> are traces recorded at relay n of python/sim.py's fixture run. A 'ticks' step is a run of "
