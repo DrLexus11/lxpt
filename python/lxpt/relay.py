@@ -34,6 +34,7 @@ TALKING_EVERY_MS = 2000
 FRAME_MAX_AGE_MS = 500
 CLAIM_MAX_AGE_MS = 1200  # a client's CLAIM older than this when processed is dropped (v1.4, choice 30)
 SUB_REFRESH_MIN_MS = 250  # a leg's unchanged SUB re-sends live spurts at most this often (v1.6, choice 32)
+SUB_REFRESH_SPURT_MAX = 0  # re-sends of one live spurt's CLAIM+TALKING to one leg; 0 = no cap (v1.7, choice 35)
 # Admission by measured occupancy (v1.6, choice 34): a new claim is refused when a
 # carrier it would use is busier than this, per mille. 1000 refuses nothing: the
 # threshold is the deployment's, set from measurements.
@@ -56,17 +57,20 @@ class RelaySettings:
     in one line (spec/floor-v1.md section 3.1)."""
 
     __slots__ = ("floor", "talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms",
-                 "occupancy_max_permille")
+                 "occupancy_max_permille", "sub_refresh_spurt_max")
 
     def __init__(self, floor=None, talking_every_ms=TALKING_EVERY_MS, frame_max_age_ms=FRAME_MAX_AGE_MS,
                  claim_max_age_ms=CLAIM_MAX_AGE_MS, sub_refresh_min_ms=SUB_REFRESH_MIN_MS,
-                 occupancy_max_permille=OCCUPANCY_MAX_PERMILLE):
+                 occupancy_max_permille=OCCUPANCY_MAX_PERMILLE, sub_refresh_spurt_max=SUB_REFRESH_SPURT_MAX):
         self.floor = floor if floor is not None else FloorSettings()
         self.talking_every_ms = talking_every_ms
         self.frame_max_age_ms = frame_max_age_ms
         self.claim_max_age_ms = claim_max_age_ms
         self.sub_refresh_min_ms = sub_refresh_min_ms
         self.occupancy_max_permille = occupancy_max_permille
+        # A slow carrier (a LoRa lane) cannot pay a CLAIM+TALKING pair on every routine SUB of
+        # every listener for the whole spurt: the host caps it per spurt and leg (choice 35).
+        self.sub_refresh_spurt_max = sub_refresh_spurt_max
         self.check()
 
     def check(self):
@@ -75,7 +79,7 @@ class RelaySettings:
         self.floor.check()
         for name, lo, hi in (("talking_every_ms", 1, 60000), ("frame_max_age_ms", 1, 60000),
                              ("claim_max_age_ms", 1, 60000), ("sub_refresh_min_ms", 0, 60000),
-                             ("occupancy_max_permille", 0, 1000)):
+                             ("occupancy_max_permille", 0, 1000), ("sub_refresh_spurt_max", 0, 255)):
             v = getattr(self, name)
             _need(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi, "range",
                   "lxpt relay settings: %s is %r, must be %d..%d" % (name, v, lo, hi))
@@ -148,9 +152,13 @@ class Relay:
         # Per client leg, when a SUB of its last got it the live spurts' CLAIM and
         # TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32).
         self.paired_at = [NEVER] * self.limits.legs
+        # Per client leg, re-sends so far of each live spurt, keyed (channel, talker, spurt);
+        # entries of spurts no longer live are dropped at the leg's next refresh (choice 35).
+        self.refreshed = [dict() for _ in range(self.limits.legs)]
         # Counters a host reads: unchanged SUBs answered, and held back by the limit (choice 32).
         self.sub_refreshes = 0
         self.sub_refreshes_limited = 0
+        self.sub_refreshes_capped = 0   # live spurts left out of a refresh by sub_refresh_spurt_max
         # Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input.
         self.occupancy = {}
         self.occupancy_refused = 0
@@ -473,6 +481,7 @@ class Relay:
         self.legs[leg] = None
         self.granted[leg] = None
         self.paired_at[leg] = NEVER
+        self.refreshed[leg].clear()
         self.admitted[leg] = [NEVER, NEVER]
         return self._take()
 
@@ -572,6 +581,16 @@ class Relay:
             for rec in ch.floor.lives():
                 if rec.profile != 0 and not (rec.local and rec.src == i):
                     pairs.append((ch, rec))
+        cap = self.s.sub_refresh_spurt_max
+        if cap:
+            done = self.refreshed[i]
+            live = {(ch.tag, rec.tag, rec.spurt) for ch, rec in pairs}
+            for k in [k for k in done if k not in live]:
+                del done[k]
+            capped = [(ch, rec) for ch, rec in pairs if done.get((ch.tag, rec.tag, rec.spurt), 0) >= cap]
+            if capped:
+                self.sub_refreshes_capped += len(capped)
+                pairs = [p for p in pairs if p not in capped]
         if not pairs:
             return
         if now - self.paired_at[i] < self.s.sub_refresh_min_ms:
@@ -580,6 +599,9 @@ class Relay:
         self.paired_at[i] = now
         self.sub_refreshes += 1
         for ch, rec in pairs:
+            if cap:
+                k = (ch.tag, rec.tag, rec.spurt)
+                self.refreshed[i][k] = self.refreshed[i].get(k, 0) + 1
             self._send("c", i, rec.blob)
             self._send("c", i, self._talking(ch, rec))
 
@@ -760,6 +782,7 @@ class Relay:
                 self.legs[i] = None
                 self.granted[i] = None
                 self.paired_at[i] = NEVER
+                self.refreshed[i].clear()
         for p in self.peers:
             if p.up and p.heard and now - p.last_seen >= PEER_LOST_MS:
                 p.heard = False
