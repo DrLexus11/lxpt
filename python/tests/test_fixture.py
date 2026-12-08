@@ -295,9 +295,33 @@ class CodecPayloads(unittest.TestCase):
 
     def test_payloads(self):
         for v in FIXTURE["codec_payloads"]:
-            got = error_of(wire.check_payload, v["profile"], B(v["hex"]))
+            got = error_of(wire.check_payload, v["profile"], B(v["hex"]), v.get("redundancy", False))
             self.assertEqual(got, v["error"], v["name"])
             record("codec_payloads/" + v["name"], got)
+
+    def test_redundant_payloads(self):
+        for v in FIXTURE["codec_redundant"]:
+            prev = None if v["previous"] is None else B(v["previous"])
+            try:
+                got = wire.redundant_payload(v["profile"], prev, B(v["current"])).hex()
+                self.assertEqual(v["error"], "ok", v["name"])
+                self.assertEqual(got, v["payload"], v["name"])
+            except WireError as e:
+                got = e.code
+                self.assertEqual(got, v["error"], v["name"])
+            record("codec_redundant/" + v["name"], got)
+
+    def test_split_payloads(self):
+        for v in FIXTURE["codec_split"]:
+            try:
+                prev, cur = wire.split_payload(v["profile"], B(v["hex"]), v["redundancy"])
+                got = (prev.hex() if prev is not None else "-") + "|" + cur.hex()
+                self.assertEqual(v["error"], "ok", v["name"])
+                self.assertEqual(got, (v["previous"] or "-") + "|" + v["current"], v["name"])
+            except WireError as e:
+                got = e.code
+                self.assertEqual(got, v["error"], v["name"])
+            record("codec_split/" + v["name"], got)
 
 
 if __name__ == "__main__":

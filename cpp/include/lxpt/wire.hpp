@@ -331,13 +331,55 @@ inline Error read_talker(const uint8_t* in, uint8_t tag[4], uint32_t* spurt) {
 
 // Refuses a FRAME payload the profile cannot carry: a Codec2 payload of another length (an
 // LXST mode byte left in, or bit-packed 700C) or an empty Opus one (Field), one past
-// FRAME_MAX_PAYLOAD (Oversize).
-inline Error check_payload(Profile p, size_t n) {
+// FRAME_MAX_PAYLOAD (Oversize). `redundancy`: the channel's Codec2 single-loss redundancy
+// is on (spec "Codec2 redundancy"), so a Codec2 payload of exactly twice the length is
+// taken too; Opus profiles ignore it.
+inline Error check_payload(Profile p, size_t n, bool redundancy = false) {
   if (!valid(p)) return Error::Field;
   const size_t want = codec2_payload_len(p);
-  if (want != 0) return n == want ? Error::Ok : Error::Field;
+  if (want != 0) return n == want || (redundancy && n == 2 * want) ? Error::Ok : Error::Field;
   if (n == 0) return Error::Field;
   return n > FRAME_MAX_PAYLOAD ? Error::Oversize : Error::Ok;
+}
+
+// The payload of a FRAME on a channel with Codec2 redundancy on: the previous FRAME's
+// codec payload, then this one's, into out (2 x codec2_payload_len(p) bytes). `previous`
+// is null for seq 0, which carries a zero-filled previous half. Codec2 profiles only, and
+// each half must be the profile's exact length (Field); a short `cap` is Oversize.
+inline Error redundant_payload(Profile p, const uint8_t* previous, size_t previous_len, const uint8_t* current,
+                               size_t current_len, uint8_t* out, size_t cap, size_t* written) {
+  if (written) *written = 0;
+  const size_t want = valid(p) ? codec2_payload_len(p) : 0;
+  if (want == 0 || !current || current_len != want) return Error::Field;
+  if (previous && previous_len != want) return Error::Field;
+  if (!out || cap < 2 * want) return Error::Oversize;
+  if (previous) memcpy(out, previous, want);
+  else memset(out, 0, want);
+  memcpy(out + want, current, want);
+  if (written) *written = 2 * want;
+  return Error::Ok;
+}
+
+// A received payload as its halves: *previous points at the carried previous FRAME's codec
+// payload, or is null for a single payload (and for Opus); *current and *current_len give
+// this FRAME's. Refuses what check_payload() refuses. No copy: the pointers are into payload.
+inline Error split_payload(Profile p, const uint8_t* payload, size_t n, bool redundancy, const uint8_t** previous,
+                           const uint8_t** current, size_t* current_len) {
+  *previous = nullptr;
+  *current = nullptr;
+  *current_len = 0;
+  const Error e = check_payload(p, n, redundancy);
+  if (e != Error::Ok) return e;
+  const size_t want = codec2_payload_len(p);
+  if (want != 0 && n == 2 * want) {
+    *previous = payload;
+    *current = payload + want;
+    *current_len = want;
+  } else {
+    *current = payload;
+    *current_len = n;
+  }
+  return Error::Ok;
 }
 
 inline Error encode(const Frame& m, uint8_t* out, size_t cap, size_t* written) {

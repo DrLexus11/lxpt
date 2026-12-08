@@ -239,6 +239,61 @@ a frame short) is refused with `field`, an empty Opus payload with `field`, and 
 line, which knows the spurt's profile: a relay forwards the ciphertext unread).
 `fixtures/lxpt_wire_v1.json` pins the sizes (`codec2`) and the checks (`codec_payloads`).
 
+**Codec2 redundancy** (lxpt 0.7.0, decision 20). On a channel whose
+**redundancy setting** is on, a Codec2 FRAME's payload carries the previous
+FRAME's codec payload, then its own: exactly twice the length above, previous
+first.
+
+| Profile | Single | Redundant | FRAME with redundancy |
+| --- | --- | --- | --- |
+| ULBW | 40 B | 80 B | 104 B |
+| VLBW | 64 B | 128 B | 152 B |
+| LBW | 80 B | 160 B | 184 B |
+
+- **Seq 0** carries a zero-filled previous half, which is never decoded.
+- **Length-implied.** No byte says which form a payload is; the length does,
+  and it means "redundant" only on a channel whose setting is on. The setting
+  is part of the channel's configuration, carried with it outside lxpt's
+  messages, and every member must run the same value.
+- **Encoder:** `redundant_payload(profile, previous, current)` (Kotlin
+  `Wire.redundantPayload`, C++ `redundant_payload()`), with `previous` null
+  at seq 0; Codec2 profiles only, each half of the exact length, else
+  `field`. The payload is then sealed as any other.
+- **Decoder:** `check_payload(profile, payload, redundancy)` takes the single
+  length always and twice it only when told redundancy is on; any other
+  length is `field`, as before. `split_payload` (Kotlin `Wire.splitPayload`)
+  gives the two halves, the previous one null for a single payload.
+- **A flag day.** A v0.6.0 talk line checks the single length only and drops
+  every redundant FRAME with `field`. Redundancy is turned on for a channel
+  only when every member's talk line is v0.7.0 or later; a member left behind
+  hears nothing on that channel, not half of it.
+- **Opus profiles are unchanged.** MQ and HQ carry one Opus packet as before;
+  their loss protection is Opus's in-band FEC, inside the codec, not lxpt's.
+  `check_payload` ignores the setting for them.
+- **Within the cap:** the largest, LBW's 160 B, is under 197. A relay
+  forwards the ciphertext unread, so relays need no change and no setting.
+
+**Receiver rule.** Per spurt the receiver keeps `next`, the seq after the last
+one it played (0 at the spurt's start). On a FRAME the floor passes for play
+(lateness and resume are the floor's, floor-v1.md section 4.2):
+
+1. `seq < next`: a duplicate or overtaken copy. Neither half is played; a
+   frame is never played twice.
+2. `seq == next`: decode this FRAME's own half.
+3. `seq == next + 1`, a gap of exactly one: decode the carried previous half
+   first (it is FRAME `next`), then this FRAME's own half. This also covers a
+   spurt whose seq 0 was lost and whose seq 1 arrives first.
+4. `seq > next + 1`: the gap is concealed as without redundancy, then this
+   FRAME's own half is decoded. The previous half recovers only the last
+   missing FRAME; decoding it after the concealment is allowed, not required.
+
+Then `next = seq + 1`. Seq 0's zero half is never decoded, since seq 0 is
+never `next + 1`.
+
+The fixture pins the checks with the setting on (`codec_payloads` entries
+with `redundancy`), the encoder (`codec_redundant`) and the split
+(`codec_split`).
+
 *Corrected 2026-11-12:* this section said 35 B for ULBW, a bit-packed 700C that no
 implementation sends; the first bench builds sent 41/65/81 B (the LXST mode byte left in).
 Neither interoperates on Codec2 with a build that follows this section.
@@ -494,6 +549,18 @@ this spec chose the following, conservatively:
 18. **Small-order Ed25519 keys are refused**, beyond RFC 8032 (section 3).
 19. **The NOTICE hop limit is unauthenticated** and never on its own a reason
     to transmit (section 5).
+20. **Codec2 single-loss redundancy is length-implied and per channel**
+    (lxpt 0.7.0, "Codec2 redundancy" in section 4). On the LoRa rung a lost
+    FRAME is 200-400 ms of speech; carrying the previous FRAME's codec payload
+    recovers any single loss at the price of twice the payload (FRAME 104-184
+    B instead of 64-104 B). No flag byte: the wire version stays 0x01, and a
+    new byte would cost every FRAME on every channel. The length cannot be
+    read alone (a 128 B payload is a redundant VLBW frame or a malformed one),
+    so the meaning comes from the channel's setting, and a v0.6.0 talk line
+    refuses the doubled length. That makes turning it on a flag day for the
+    channel, said plainly in section 4. Opus profiles keep their in-band FEC
+    and are not touched. **Not in this release:** a short Codec2 3200 profile
+    for BLE (no BLE talk path exists on phones or boards yet).
 
 ## 8. Board fitness
 
