@@ -23,7 +23,7 @@ The host verifies every CLAIM and RELEASE signature before it calls the core
 
 import hashlib
 
-__all__ = ["Floor", "Counters", "Claim", "Rec", "fmt_action", "order_key", "NEVER",
+__all__ = ["Floor", "FloorSettings", "SettingsError", "Counters", "Claim", "Rec", "fmt_action", "order_key", "NEVER",
            "PENDING", "KNOWN", "LIVE", "LOST", "YIELDED", "ENDED"]
 
 # --- timers, in milliseconds (spec/floor-v1.md section 3) ---------------------------
@@ -44,6 +44,61 @@ CLAIM_SENDS = 3
 TALK_LIMIT_S = 30
 
 NEVER = -1000000000  # a time before any clock the core is given
+
+
+class SettingsError(ValueError):
+    """Settings refused when built (spec/floor-v1.md section 3.1). ``code`` is
+    ``range`` (a value out of its range) or ``coupling`` (two values that must
+    agree do not); the message is one line, naming the values."""
+
+    def __init__(self, code, message):
+        ValueError.__init__(self, message)
+        self.code = code
+
+
+def _need(ok, code, message):
+    if not ok:
+        raise SettingsError(code, message)
+
+
+class FloorSettings:
+    """The floor's timers and bounds that a host may set (v1.6, choice 33),
+    each defaulting to the constant above, so a floor built without settings
+    behaves exactly as before. A channel-wide profile: every node of a channel
+    should run the same set, because the claim retry runs on phones and the
+    remote hold on relays (section 3.1). Checked when built: an invalid set
+    raises SettingsError, in one line."""
+
+    __slots__ = ("settle_cap_ms", "remote_hold_ms", "claim_retry_ms", "claim_sends", "late_ms")
+
+    def __init__(self, settle_cap_ms=SETTLE_CAP_MS, remote_hold_ms=REMOTE_HOLD_MS, claim_retry_ms=CLAIM_RETRY_MS,
+                 claim_sends=CLAIM_SENDS, late_ms=LATE_MS):
+        self.settle_cap_ms = settle_cap_ms
+        self.remote_hold_ms = remote_hold_ms
+        self.claim_retry_ms = claim_retry_ms
+        self.claim_sends = claim_sends
+        self.late_ms = late_ms
+        self.check()
+
+    def check(self):
+        """Raises SettingsError unless the set is valid (section 3.1)."""
+        for name, lo, hi in (("settle_cap_ms", 0, 60000), ("remote_hold_ms", 1, 60000),
+                             ("claim_retry_ms", 1, 60000), ("claim_sends", 1, 255), ("late_ms", 1, 60000)):
+            v = getattr(self, name)
+            _need(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi, "range",
+                  "lxpt floor settings: %s is %r, must be %d..%d" % (name, v, lo, hi))
+        _need(self.remote_hold_ms >= self.claim_retry_ms, "coupling",
+              "lxpt floor settings: remote_hold_ms %d is shorter than claim_retry_ms %d; a remote claim must be held "
+              "at least one claim retry (floor-v1.md 3.1)" % (self.remote_hold_ms, self.claim_retry_ms))
+        _need(self.remote_hold_ms > self.settle_cap_ms, "coupling",
+              "lxpt floor settings: remote_hold_ms %d is not longer than settle_cap_ms %d; a remote claim must be "
+              "held past its relay's settle window (floor-v1.md 3.1)" % (self.remote_hold_ms, self.settle_cap_ms))
+
+    def as_dict(self):
+        return {k: getattr(self, k) for k in self.__slots__}
+
+
+DEFAULT_SETTINGS = FloorSettings()
 
 PENDING, KNOWN, LIVE, LOST, YIELDED, ENDED = "pending", "known", "live", "lost", "yielded", "ended"
 
@@ -92,20 +147,20 @@ def frame_ms(profile):
     return _FRAME_MS.get(profile, 0)
 
 
-def behind(rec, seq, rx):
-    """Whether frame ``seq`` of ``rec``, received at ``rx``, is more than LATE_MS
-    behind the spurt's schedule: its offset ``rx - seq x frame time`` against the
-    spurt's best offset (v1.2). False with no schedule yet (profile unknown, or no
-    frame timed). Reads the schedule only."""
+def behind(rec, seq, rx, late_ms=LATE_MS):
+    """Whether frame ``seq`` of ``rec``, received at ``rx``, is more than
+    ``late_ms`` (LATE_MS unless set) behind the spurt's schedule: its offset
+    ``rx - seq x frame time`` against the spurt's best offset (v1.2). False with
+    no schedule yet (profile unknown, or no frame timed). Reads the schedule only."""
     fm = frame_ms(rec.profile)
     if fm == 0 or rec.best_offset is None:
         return False
-    return rx - seq * fm - rec.best_offset > LATE_MS
+    return rx - seq * fm - rec.best_offset > late_ms
 
 
-def keep_schedule(rec, seq, rx):
+def keep_schedule(rec, seq, rx, late_ms=LATE_MS):
     """A live spurt's frame [seq], received at [rx]: whether it is late (more than
-    LATE_MS behind the schedule), keeping the schedule (v1.2). The first timed frame
+    ``late_ms``, LATE_MS unless set, behind the schedule), keeping the schedule (v1.2). The first timed frame
     sets the best offset, an earlier one lowers it; a late frame arriving at least
     half a frame time after the previous one adds to a run, any other frame ends
     it, and REANCHOR_AFTER of them re-anchor the schedule on this frame, which is
@@ -119,7 +174,7 @@ def keep_schedule(rec, seq, rx):
         rec.last_arrival = rx - fm
     if offset < rec.best_offset:
         rec.best_offset = offset
-    late = offset - rec.best_offset > LATE_MS
+    late = offset - rec.best_offset > late_ms
     rec.late_run = rec.late_run + 1 if late and rx - rec.last_arrival >= fm // 2 else 0
     if rec.late_run >= REANCHOR_AFTER:
         rec.best_offset = offset
@@ -253,8 +308,11 @@ class Floor:
     """One channel's floor at one node. Each call returns the list of actions it
     produced, as (kind, rec, other, reason) tuples, in the order the spec gives."""
 
-    def __init__(self, role, channel_tag, counters, capacity=4, talk_limit_s=TALK_LIMIT_S):
+    def __init__(self, role, channel_tag, counters, capacity=4, talk_limit_s=TALK_LIMIT_S, settings=None):
         assert role in ("relay", "phone")
+        if settings is not None and not isinstance(settings, FloorSettings):
+            raise TypeError("settings must be a FloorSettings")
+        self.s = settings if settings is not None else DEFAULT_SETTINGS
         self.role = role
         self.channel_tag = bytes(channel_tag)
         self.counters = counters
@@ -285,6 +343,19 @@ class Floor:
         if not rs:
             return None
         return min(rs, key=lambda r: (_STATE_RANK[r.state], r.order))
+
+    def needs_refresh(self, tag, spurt):
+        """A listener's late-entry check (v1.6, choice 32): whether a FRAME's clear
+        header (talker tag, spurt) names a spurt this phone cannot play for want
+        of its CLAIM or TALKING, which its relay re-sends on an unchanged SUB.
+        True with no record (no verified CLAIM, or not one yet) or a record whose
+        profile is still 0 (no GRANT or TALKING gave it). False for a spurt that
+        has ended here (a re-sent CLAIM or TALKING cannot bring it back) and for
+        the phone's own. The host applies the timing (floor-v1.md section 5.7)."""
+        rec = self.find_tag(tag, spurt, ended=True)
+        if rec is None:
+            return True
+        return rec.state != ENDED and not rec.own and rec.profile == 0
 
     def lives(self):
         return self._sorted(LIVE)
@@ -376,7 +447,7 @@ class Floor:
         """A verified CLAIM, from this relay's client (``c.local``) or from
         elsewhere (a peer relay; at a phone, its relay). ``settle_ms`` is the
         channel's settle window now (a relay's measured peer RTT)."""
-        self.settle_ms = min(SETTLE_CAP_MS, max(0, settle_ms))
+        self.settle_ms = min(self.s.settle_cap_ms, max(0, settle_ms))
         last = self.counters.last(self.channel_tag, c.who)
         rec = self.find(c.who, c.spurt)
         if rec is not None or (last is not None and c.spurt <= last):
@@ -402,7 +473,7 @@ class Floor:
                 self._emit("pending", rec)
         elif self.role == "relay" and blocker is None:
             rec.state = PENDING
-            rec.hold_until = now + REMOTE_HOLD_MS
+            rec.hold_until = now + self.s.remote_hold_ms
             self._emit("pending", rec)
         else:
             rec.state = KNOWN
@@ -469,7 +540,7 @@ class Floor:
             # backlog never does, however soon it arrives.
             windowed = rec.state == LOST or rec.lost_window
             if seq <= rec.last_seq or (rx - rec.lost_at >= RESUME_WINDOW_MS if windowed
-                                       else now - rec.lost_at >= RESUME_MS) or behind(rec, seq, rx):
+                                       else now - rec.lost_at >= RESUME_MS) or behind(rec, seq, rx, self.s.late_ms):
                 return self._take(), rec, False
             rec.last_seq = seq
             w = self.holder()
@@ -489,7 +560,7 @@ class Floor:
             return self._take(), rec, False
         rec.last_heard = max(rec.last_heard, rx)
         rec.last_seq = max(rec.last_seq, seq)
-        rec.last_late = keep_schedule(rec, seq, rx)
+        rec.last_late = keep_schedule(rec, seq, rx, self.s.late_ms)
         if rec.quiet:
             rec.quiet = False
             self._emit("unquiet", rec)
@@ -517,7 +588,7 @@ class Floor:
 
     def tick(self, now, settle_ms=0):
         """Judge every timer, after the host has drained its ingress."""
-        self.settle_ms = min(SETTLE_CAP_MS, max(0, settle_ms))
+        self.settle_ms = min(self.s.settle_cap_ms, max(0, settle_ms))
         gap = 0 if self.last_tick is None else now - self.last_tick
         self.last_tick = now
         if gap > QUIET_MS:
@@ -549,9 +620,9 @@ class Floor:
                     self._end(now, r, YIELDED)
             elif r.state == PENDING and r.own:
                 if now >= r.retry_at:
-                    if r.sends < CLAIM_SENDS:
+                    if r.sends < self.s.claim_sends:
                         r.sends += 1
-                        r.retry_at = now + CLAIM_RETRY_MS
+                        r.retry_at = now + self.s.claim_retry_ms
                         self._emit("retry", r)
                     else:
                         self._end(now, r, "gave_up")
@@ -596,7 +667,7 @@ class Floor:
         self.counters.advance(now, self.channel_tag, c.who, c.spurt)
         rec.state = PENDING
         rec.sends = 1
-        rec.retry_at = now + CLAIM_RETRY_MS
+        rec.retry_at = now + self.s.claim_retry_ms
         self._emit("pending", rec)
         return self._take()
 

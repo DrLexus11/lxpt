@@ -348,15 +348,42 @@ object Wire {
     /**
      * Refuses a FRAME payload [profile] cannot carry: a Codec2 payload of another length (an
      * LXST mode byte left in, or bit-packed 700C) with "field", an empty Opus one with "field",
-     * and one past [FRAME_MAX_PAYLOAD] with "oversize".
+     * and one past [FRAME_MAX_PAYLOAD] with "oversize". [redundancy]: the channel's Codec2
+     * single-loss redundancy is on, so a Codec2 payload of exactly twice the length is taken
+     * too; Opus profiles ignore it.
      */
-    fun checkPayload(profile: Profile, payload: ByteArray) {
+    fun checkPayload(profile: Profile, payload: ByteArray, redundancy: Boolean = false) {
         val want = profile.codec2PayloadLen
         when {
-            want != null -> if (payload.size != want) throw WireException("field")
+            want != null -> if (payload.size != want && !(redundancy && payload.size == 2 * want)) throw WireException("field")
             payload.isEmpty() -> throw WireException("field")
             payload.size > FRAME_MAX_PAYLOAD -> throw WireException("oversize")
         }
+    }
+
+    /**
+     * The payload of a FRAME on a channel with Codec2 redundancy on: the previous FRAME's
+     * codec payload, then this one's (spec "Codec2 redundancy"). [previous] is null for seq
+     * 0, which carries a zero-filled previous half. Codec2 profiles only; each half must be
+     * the profile's exact payload length.
+     */
+    fun redundantPayload(profile: Profile, previous: ByteArray?, current: ByteArray): ByteArray {
+        val want = profile.codec2PayloadLen ?: throw WireException("field")
+        if (current.size != want) throw WireException("field")
+        if (previous != null && previous.size != want) throw WireException("field")
+        return (previous ?: ByteArray(want)) + current
+    }
+
+    /**
+     * A received payload as (previous, current): previous is the carried previous FRAME's
+     * codec payload, or null for a single payload (and for Opus). Refuses what
+     * [checkPayload] refuses.
+     */
+    fun splitPayload(profile: Profile, payload: ByteArray, redundancy: Boolean): Pair<ByteArray?, ByteArray> {
+        checkPayload(profile, payload, redundancy)
+        val want = profile.codec2PayloadLen
+        if (want == null || payload.size == want) return Pair(null, payload.copyOf())
+        return Pair(payload.copyOfRange(0, want), payload.copyOfRange(want, payload.size))
     }
 
     /** The message type code, after the version and type checks. */

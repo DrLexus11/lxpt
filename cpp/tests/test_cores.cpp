@@ -222,6 +222,42 @@ static FloorClaim claim_of(const Value& e) {
   return c;
 }
 
+// A scenario's settings: the fields its "settings" object sets, the rest at their defaults.
+static FloorSettings floor_settings_from(const Value& d) {
+  FloorSettings s;
+  if (d.has("settle_cap_ms")) s.settle_cap_ms = d["settle_cap_ms"].i;
+  if (d.has("remote_hold_ms")) s.remote_hold_ms = d["remote_hold_ms"].i;
+  if (d.has("claim_retry_ms")) s.claim_retry_ms = d["claim_retry_ms"].i;
+  if (d.has("claim_sends")) s.claim_sends = d["claim_sends"].i;
+  if (d.has("late_ms")) s.late_ms = d["late_ms"].i;
+  return s;
+}
+
+static RelaySettings relay_settings_from(const Value& d) {
+  RelaySettings s;
+  s.floor = floor_settings_from(d);
+  if (d.has("talking_every_ms")) s.talking_every_ms = d["talking_every_ms"].i;
+  if (d.has("frame_max_age_ms")) s.frame_max_age_ms = d["frame_max_age_ms"].i;
+  if (d.has("claim_max_age_ms")) s.claim_max_age_ms = d["claim_max_age_ms"].i;
+  if (d.has("sub_refresh_min_ms")) s.sub_refresh_min_ms = d["sub_refresh_min_ms"].i;
+  if (d.has("occupancy_max_permille")) s.occupancy_max_permille = int32_t(d["occupancy_max_permille"].i);
+  return s;
+}
+
+static void run_settings_checks(const Value& f, const std::string& kind) {
+  const Value& cs = f["settings_checks"];
+  for (size_t i = 0; i < cs.size(); i++) {
+    const Value& v = cs[i];
+    const SettingsVerdict r =
+        kind == "floor" ? check_settings(floor_settings_from(v["settings"])) : check_settings(relay_settings_from(v["settings"]));
+    const std::string got = verdict_name(r.verdict);
+    check(got == v["error"].s, kind + "_settings/" + v["name"].s + " got " + got);
+    check((r.verdict == Verdict::Ok) == (r.message == nullptr) && (!r.message || !std::strchr(r.message, '\n')),
+          kind + "_settings/" + v["name"].s + ": one line when refused, none when ok");
+    g_lines.push_back(kind + "_settings/" + v["name"].s + " " + got);
+  }
+}
+
 static std::string ref_line(SpurtRec* r) {
   return r ? "holder " + hex(r->who, HASH_LEN) + "/" + std::to_string(r->spurt) : std::string("holder -");
 }
@@ -238,8 +274,9 @@ static void run_floor(const Value& f) {
     uint8_t tag[TAG_LEN];
     fill(v["channel_tag"], tag, TAG_LEN);
     counters.init(cstore.data(), cstore.size());
+    const FloorSettings fs = v.has("settings") ? floor_settings_from(v["settings"]) : FloorSettings();
     check(floor.init(v["role"].s == "phone" ? Role::Phone : Role::Relay, tag, &counters, rstore.data(), rstore.size(),
-                     uint8_t(v["talk_limit_s"].i)),
+                     uint8_t(v["talk_limit_s"].i), fs),
           name + ": init");
     FloorCapture sink;
     std::vector<std::string> all;
@@ -251,7 +288,8 @@ static void run_floor(const Value& f) {
       std::vector<std::string> extra;
       if (d == "claim" || d == "key") {
         const FloorClaim c = claim_of(e);
-        if (d == "claim") core([&] { floor.claim(at, c, 0, sink); });
+        const int64_t settle = e.has("settle_ms") ? e["settle_ms"].i : 0;
+        if (d == "claim") core([&] { floor.claim(at, c, settle, sink); });
         else core([&] { floor.key(at, c, sink); });
       } else if (d == "talking") {
         uint8_t t[TAG_LEN];
@@ -309,6 +347,13 @@ static void run_floor(const Value& f) {
         core([&] { floor.yielded(at, t, sp, w, ws, pre, sink); });
       } else if (d == "end") {
         core([&] { floor.end(at, sink); });
+      } else if (d == "needs_refresh") {
+        uint8_t t[TAG_LEN];
+        fill(e["tag"], t, TAG_LEN);
+        bool yes = false;
+        const uint32_t sp = uint32_t(e["spurt"].i);
+        core([&] { yes = floor.needs_refresh(t, sp); });
+        extra.push_back(yes ? "refresh yes" : "refresh no");
       } else {
         check(false, name + ": unknown step " + d);
       }
@@ -345,7 +390,8 @@ static void run_relay(const Value& f) {
     lim.talkers = size_t(l["talkers"].i);
     uint8_t h[HASH_LEN];
     fill(v["relay_hash"], h, HASH_LEN);
-    check(relay->init(h, lim, uint8_t(v["talk_limit_s"].i)), name + ": init");
+    const RelaySettings rs = v.has("settings") ? relay_settings_from(v["settings"]) : RelaySettings();
+    check(relay->init(h, lim, uint8_t(v["talk_limit_s"].i), rs), name + ": init");
     RelayCapture sink;
     std::vector<std::string> all;
     const Value& steps = v["steps"];
@@ -385,6 +431,15 @@ static void run_relay(const Value& f) {
         core([&] { relay->peer_rtt(at, index, rtt, sink); });
       } else if (d == "peer_down") {
         core([&] { relay->peer_down(at, index, sink); });
+      } else if (d == "counts") {
+        head.push_back("counts sub_refreshes=" + std::to_string(relay->sub_refreshes()) +
+                       " sub_refreshes_limited=" + std::to_string(relay->sub_refreshes_limited()) +
+                       " occupancy_refused=" + std::to_string(relay->occupancy_refused()));
+      } else if (d == "occupancy") {
+        const std::string c = e["carrier"].s;
+        const Carrier car = c == "ip" ? Carrier::Ip : c == "ble" ? Carrier::Ble : c == "gfsk" ? Carrier::Gfsk : Carrier::Halow;
+        const int32_t pm = e["permille"].kind == Value::Int ? int32_t(e["permille"].i) : -1;
+        core([&] { relay->set_occupancy(car, pm); });
       } else {
         check(false, name + ": unknown step " + d);
       }
@@ -422,13 +477,15 @@ int main(int argc, char** argv) {
         "constants");
   run_floor(floor);
   run_relay(relay);
+  run_settings_checks(floor, "floor");
+  run_settings_checks(relay, "relay");
   check(!g_overflow, "capture buffers large enough");
   check(g_core_allocs == 0, "no core call reached operator new");
   if (argc > 3 && std::string(argv[3]) != "-") {
     std::ofstream out(argv[3], std::ios::app);
     for (size_t i = 0; i < g_lines.size(); i++) out << g_lines[i] << "\n";
   }
-  std::printf("# cores: %d checks, %d failures, %zu scenarios, %zu allocations inside core calls\n", g_checks,
+  std::printf("# cores: %d checks, %d failures, %zu cross-check lines, %zu allocations inside core calls\n", g_checks,
               g_failures, g_lines.size(), g_core_allocs);
   return g_failures ? 1 : 0;
 }

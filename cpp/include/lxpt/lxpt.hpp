@@ -12,6 +12,9 @@
 #ifndef LXPT_LXPT_HPP
 #define LXPT_LXPT_HPP
 
+// The lxpt release these headers are (python/lxpt/__init__.py, kotlin/build.gradle.kts).
+#define LXPT_VERSION "0.7.0"
+
 #include "channel.hpp"
 #include "crypto.hpp"
 #include "floor.hpp"

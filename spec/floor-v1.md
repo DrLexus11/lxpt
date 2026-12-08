@@ -1,4 +1,22 @@
-# lxpt floor and relay cores v1.5
+# lxpt floor and relay cores v1.6
+
+**v1.6** (lxpt 0.7.0) adds the protocol rules a talk path with bounded
+timing needs: tunable timers, a fast repair for a listener who missed a
+spurt's start, and admission by measured load. It adds no message and changes no byte here; the one wire change of
+the release, Codec2 single-loss redundancy, is a payload length in
+[wire-v1.md](wire-v1.md) (decision 20).
+- **Settings** (choice 33): the floor's and relay's timers and bounds are
+  settings with today's values as defaults, checked when built: the remote
+  hold must cover the claim retry and exceed the settle cap (section 3.1).
+  No default changes.
+- **Late-entry refresh** (choice 32): a client SUB with an unchanged list
+  gets the CLAIM and a TALKING of each live spurt on its voice channels, at
+  most every 250 ms per leg (section 5.4); a listener that cannot play a
+  FRAME re-sends its SUB (section 5.7, `needs_refresh`).
+- **Admission by measured occupancy** (choice 34): a relay given carriers'
+  occupancy refuses a new claim on a carrier above its threshold with BUSY
+  `rate_limited` and no holder (section 5.3). No input, or the default
+  threshold, admits as before.
 
 **v1.5** (lxpt 0.6.0) tells a talker about a listener who joins during its spurt.
 A key-up that came before the listener's SUB reached the relay got a GRANT
@@ -101,28 +119,96 @@ whatever may pre-empt also orders first.
 
 ## 3. Constants
 
+Values marked **setting** are defaults a host may change (v1.6, choice 33;
+section 3.1). Everything else is fixed.
+
 | Name | Value | Meaning |
 | --- | --- | --- |
-| `SETTLE_CAP_MS` | 300 | the settle window's cap |
-| `REMOTE_HOLD_MS` | 600 | how long a relay lets a remote claim with no evidence hold back local claims that order after it |
+| `SETTLE_CAP_MS` | 300, **setting** | the settle window's cap |
+| `REMOTE_HOLD_MS` | 600, **setting** | how long a relay lets a remote claim with no evidence hold back local claims that order after it |
 | `QUIET_MS` | 1200 | silence before `quiet` (max(3 frame times, 1.2 s) is 1.2 s for every v1 profile) |
 | `LOST_MIN_MS`, `LOST_MAX_MS` | 5000, 15000 | floor lost is `min(15000, max(5000, stall p99 * 3 // 2))` |
 | `RESUME_WINDOW_MS` | 2000 | a lost spurt can come back only on a frame received within this of its loss; then it is dead (v1.1) |
 | `RESUME_MS` | 20000 | a yielded spurt can come back within this |
 | `TOMBSTONE_MS` | 30000 | an ended record is kept this long |
 | `LIMIT_GRACE_MS` | 1000 | a relay ends a spurt this long past its talk limit |
-| `CLAIM_RETRY_MS`, `CLAIM_SENDS` | 600, 3 | a phone sends its claim up to 3 times, 600 ms apart |
+| `CLAIM_RETRY_MS`, `CLAIM_SENDS` | 600, 3, **settings** | a phone sends its claim up to 3 times, 600 ms apart |
 | `TALK_LIMIT_S` | 30 | the default talk limit |
 | `SUB_LEASE_MS` | 60000 | a SUB's lease |
 | `PEER_EVERY_MS`, `PEER_LOST_MS` | 5000, 15000 | PEER period; a peer silent this long loses its summary |
-| `TALKING_EVERY_MS` | 2000 | the heartbeat (CLAIM + TALKING) period |
+| `TALKING_EVERY_MS` | 2000, **setting** | the heartbeat (CLAIM + TALKING) period |
 | `YIELD_AGAIN_MS` | 1000 | a yielded local talker still sending gets its YIELD again at most once per this |
-| `FRAME_MAX_AGE_MS` | 500 | a frame older than this when processed is not forwarded |
-| `CLAIM_MAX_AGE_MS` | 1200 | a client's CLAIM older than this when processed is refused (choice 30) |
-| `LATE_MS`, `REANCHOR_AFTER` | 800, 5 | a frame this far behind its spurt's schedule is late: a relay does not forward it, and it does not resume a lost spurt; this many late frames in a row at real-time pace re-anchor the schedule, at relays and phones alike (v1.2) |
+| `FRAME_MAX_AGE_MS` | 500, **setting** | a frame older than this when processed is not forwarded |
+| `CLAIM_MAX_AGE_MS` | 1200, **setting** | a client's CLAIM older than this when processed is refused (choice 30) |
+| `SUB_REFRESH_MIN_MS` | 250, **setting** | a leg's unchanged SUB gets the live spurts' CLAIM and TALKING at most once per this (v1.6, choice 32) |
+| `OCCUPANCY_MAX_PERMILLE` | 1000, **setting** | a new claim is refused when a carrier it would use reads above this (v1.6, choice 34) |
+| `LATE_MS`, `REANCHOR_AFTER` | 800 (**setting**), 5 | a frame this far behind its spurt's schedule is late: a relay does not forward it, and it does not resume a lost spurt; this many late frames in a row at real-time pace re-anchor the schedule, at relays and phones alike (v1.2) |
 | frame time | ULBW 400, VLBW 320, LBW 200, MQ and HQ 60 ms | per profile, for the schedule (LXST's frame times) |
 | claims per client leg | 2 per 1000 ms | admission (section 5.3) |
 | `EMERGENCY_EVERY_MS` | 10000 | one new Emergency claim per identity per channel |
+
+### 3.1 Settings (v1.6)
+
+A floor takes **floor settings** and a relay takes **relay settings**, which
+carry the floor settings its channels' floors run with. Every field defaults
+to the constant above, so a core built without settings behaves exactly as
+v1.5 did, and every v1.5 scenario in the fixtures runs on the defaults.
+
+| Settings | Field | Default | Range |
+| --- | --- | --- | --- |
+| floor | `settle_cap_ms` | 300 | 0..60000 |
+| floor | `remote_hold_ms` | 600 | 1..60000 |
+| floor | `claim_retry_ms` | 600 | 1..60000 |
+| floor | `claim_sends` | 3 | 1..255 |
+| floor | `late_ms` | 800 | 1..60000 |
+| relay | `talking_every_ms` | 2000 | 1..60000 |
+| relay | `frame_max_age_ms` | 500 | 1..60000 |
+| relay | `claim_max_age_ms` | 1200 | 1..60000 |
+| relay | `sub_refresh_min_ms` | 250 | 0..60000 |
+| relay | `occupancy_max_permille` | 1000 | 0..1000 |
+
+`sub_refresh_min_ms` is the late-entry refresh's rate limit per leg
+(section 5.4, SUB; choice 32); 0 sends a refresh on every unchanged SUB that
+finds a live spurt. `occupancy_max_permille` is the admission threshold
+(section 5.3; choice 34); at 1000 nothing can read above it, so a relay
+refuses nothing until a deployment sets it from measurements.
+
+**Two couplings.** The remote hold is the time a relay lets a better remote
+claim with no evidence hold back its own clients' claims (choice 1). Two
+other timers must fit inside it:
+
+- `remote_hold_ms >= claim_retry_ms`. The better claim's evidence can be
+  lost: its first GRANT (section 9, shape 2) or its relay's TALKING. Its
+  phone repairs that with a retry one `claim_retry_ms` after its first send,
+  and its retry is granted again at once. A hold shorter than the retry
+  lets every rival relay grant its own client before that repair can start,
+  so shape 2 becomes the rule on any loss. The defaults sit on the bound
+  (600 and 600), and §9's measurements are for them. A shorter retry allows
+  a shorter hold, never below it.
+- `remote_hold_ms > settle_cap_ms`. The better claim's own relay grants it
+  only when its settle window ends, up to `settle_cap_ms` after it forwarded
+  the CLAIM. A hold no longer than that window ends before the grant's
+  TALKING can arrive even with no loss at all.
+
+A set that breaks a range or a coupling is **refused when it is built**, in
+one line naming the field, or the two fields of a coupling (Python and Kotlin
+give the values too; Python `SettingsError`, a
+`ValueError`; Kotlin `SettingsException`, an `IllegalArgumentException`; C++
+`check_settings()` gives the verdict and a static message, and `init()`
+returns false). The verdict is `range` or `coupling`, the same in all three
+(the fixtures' `settings_checks`).
+
+**A channel-wide profile.** The claim retry runs on phones and the remote hold
+and settle cap on relays, so the couplings hold only if every node of a
+channel runs the same floor settings. The cores cannot see another node's
+settings: a deployment that sets them per node keeps the couplings itself.
+`claim_max_age_ms` follows the claim's span (choice 30: `(claim_sends - 1) x
+claim_retry_ms`, 1200 ms at the defaults); a shorter span leaves the default
+bound valid but looser, and is not checked.
+
+**Not settings.** The lost and resume bounds (`LOST_MIN_MS`, `LOST_MAX_MS`,
+`RESUME_WINDOW_MS`, `RESUME_MS`) stay fixed until relays' stalls are bounded
+and measured (section 9).
 
 ## 4. The floor core
 
@@ -368,6 +454,7 @@ limit is ignored.
 | `leg_down(now, leg)` | the slot or BLE peer was released |
 | `peer_up(now, index, rtt)`, `peer_rtt(now, index, rtt)`, `peer_down(now, index)` | a peer relay found, its measured RTT, gone |
 | `tick(now, stall_p99)` | once per pass, with the relay's measured stall p99 |
+| `set_occupancy(carrier, permille)` | a carrier's measured channel occupancy, 0-1000 per mille, from its driver; none (C++: negative) clears it (v1.6, choice 34) |
 
 Outputs: **send** (`c<leg>` or `p<index>`, bytes) and **note** (channel tag,
 floor action). Notes come first for each floor action, then the sends it
@@ -379,7 +466,14 @@ A copy received more than `CLAIM_MAX_AGE_MS` (1200 ms) before now (the host
 passes `rx`, when its leg received it) is refused silently, and counts for
 nothing below (v1.4, choice 30). Decode the CLAIM structurally; not a CLAIM, or no such channel: refuse. With
 the counter for (channel, who of its key): `spurt < last` is refused silently;
-`spurt == last` is a retry and passes uncounted. Otherwise, if the older of
+`spurt == last` is a retry and passes uncounted. **Occupancy** (v1.6, choice
+34): otherwise, take the highest measured occupancy among the carriers the
+claim would use, the claimer's leg's and every voice leg's on the channel
+(`set_occupancy`; a value above 1000 counts as 1000). If any has an input and
+the highest is above `occupancy_max_permille`, refuse at once with BUSY
+`rate_limited` and **no holder** to the leg, send no holder's CLAIM, count it
+(`occupancy_refused`), and do not charge the leg's budget below. With no
+input on any of them, admit as before. Otherwise, if the older of
 **the leg's** two last admission times is less than 1000 ms ago, refuse with
 the holder's CLAIM (if any) then BUSY `rate_limited` (holder optional) to the
 leg; else record the admission and pass. The budget is per leg, not per
@@ -404,6 +498,19 @@ dropped; from one that is, anything at all refreshes its `last_heard`.
   one the last GRANT sent the talker's leg for this spurt named. If no frame
   of that spurt has arrived yet (`last_seq` is -1), the GRANT is **owed**
   instead, and goes when its first frame arrives (5.4, FRAME).
+  **Refresh** (v1.6, choice 32): a SUB whose list is **unchanged** (the same
+  set of channel tag, member tag and mode after the rules above; the carrier
+  is not compared) takes neither of those paths, since nothing on it is new.
+  Its listener may have lost a live spurt's CLAIM or TALKING and cannot play
+  it (5.7). For every channel the leg lists as **voice**, in tag order, the
+  CLAIM then a TALKING of each live spurt whose profile is known, not the
+  leg's own: the late joiner's pairs, in the late joiner's order. At most once
+  per `sub_refresh_min_ms` (250 ms) per leg: the leg keeps when a SUB of its
+  last got it pairs (a refresh, or a late joiner's that sent any), and an
+  unchanged SUB inside that time only renews the lease and sends nothing. One
+  that finds nothing live sends nothing and starts no wait. `leg_down` and the
+  lease's end clear the clock. The relay counts refreshes sent
+  (`sub_refreshes`) and those the limit held back (`sub_refreshes_limited`).
 - **PEER** (peer only): replaces the summary; the first entry per channel tag,
   each only if its channel exists or can be created; members kept sorted and
   distinct. For every channel newly listed, the CLAIM and a TALKING of each
@@ -531,6 +638,42 @@ fit ends the list. The stall p99 saturates at 65535.
 4. Channels no leg and no peer lists, whose floor holds only ended records,
    are freed.
 
+### 5.7 A listener's refresh (client rule, v1.6)
+
+This rule binds phones and other hosts that listen; the cores do not run it.
+A phone plays a spurt only after a **verified CLAIM** for it, and with its
+profile from the GRANT or a TALKING (4.2). If it lost the CLAIM or the
+TALKING, every FRAME of that spurt is unplayable until the next heartbeat,
+up to `talking_every_ms` (2 s) later. The relay re-sends both on an
+unchanged SUB (5.4, SUB; choice 32), so the listener asks for them:
+
+1. A FRAME arrives for (channel, talker tag, spurt) on a channel the phone
+   lists as voice.
+2. The phone asks its floor `needs_refresh(talker tag, spurt)` (Kotlin
+   `needsRefresh`). It is true with **no record** (no verified CLAIM yet) or
+   a record whose **profile is still 0**; false for the phone's own spurt and
+   for one that has **ended** here (a re-sent CLAIM cannot bring it back).
+   If false, the frame goes on as before.
+3. If true, the frame is not played. The phone re-sends its **current SUB,
+   unchanged** (the same entries; a changed list takes the late joiner's path
+   instead and refreshes only newly listed channels), unless it re-sent one
+   for this spurt less than **250 ms** ago, or its first re-send for this
+   spurt was more than **2 s** ago. Past 2 s it stops: the heartbeat has
+   come round by then, and a spurt it still cannot play is one the relay
+   does not hold live.
+4. The relay renews the lease and, unless its own limit (`sub_refresh_min_ms`)
+   holds it back, sends the CLAIM then a TALKING of each live spurt on the
+   leg's voice channels, the phone's own excepted.
+5. The phone verifies the CLAIM and passes it to its floor, then the
+   TALKING; `needs_refresh` turns false, and the spurt's next FRAME plays.
+   A FRAME that arrived before the CLAIM is not played late.
+
+The phone keeps the 250 ms and 2 s clocks per (channel, talker tag, spurt),
+and may forget them when the spurt ends. A refresh SUB also renews the lease,
+which is harmless. The first FRAME of a spurt can race its own CLAIM at a
+relay that forwards both at once; the phone's re-send then costs one SUB and,
+at most, one redundant pair.
+
 ## 6. Fixtures and conformance
 
 `fixtures/lxpt_floor_v1.json` holds floor scenarios: a role, a channel tag, a
@@ -538,12 +681,25 @@ capacity, a counters size and a talk limit, then steps (`do`, `at`, inputs,
 `expect`). `expect` is every line the step produced: the actions (4.4), then
 `forward`/`drop` for a frame or `new`/`seen` for a release, then
 `holder <rec>` or `holder -`. A `ticks` step is `count` ticks `every` ms apart
-from `at`.
+from `at`. A `claim` step may carry `settle_ms`, the settle window passed
+with it (0 without).
+
+A scenario in either fixture may carry `settings`: the settings fields it
+sets, every other at its default (section 3.1); one without runs on the
+defaults. Each fixture also holds `settings_checks`: a set of fields over the
+defaults and the verdict building it must give, `ok`, `range` or `coupling`,
+recorded as one cross-check line each (`floor_settings/<name>`,
+`relay_settings/<name>`).
 
 `fixtures/lxpt_relay_v1.json` holds relay scenarios: a relay hash, limits and
 a talk limit, then steps whose `expect` is `admit ok|no` (for an admit) and
 every action line: `send c<leg>|p<index> <hex>` and
-`note <channel tag hex> <action line>`. Scenarios named `sim_R0` to `sim_R2`
+`note <channel tag hex> <action line>`. A `counts` step reads the relay's
+counters, `counts sub_refreshes=<n> sub_refreshes_limited=<n>
+occupancy_refused=<n>` (v1.6); an `occupancy` step passes `set_occupancy`
+(`permille` null clears it) and gives nothing. A
+floor `needs_refresh` step gives `refresh yes|no` (5.7) before its `holder`
+line. Scenarios named `sim_R0` to `sim_R2`
 are every call the simulator's fixture run made into each of its three relays,
 so the decisions the simulator gate rests on are replayed by every
 implementation; runs of idle ticks are compressed into `ticks` steps whose
@@ -985,7 +1141,9 @@ rule open or a rule failed the gate, v1 chose:
     granted by its own relay, which sees the change in this relay's PEER and
     applies the same rule), only live ones, never for the talker's own SUB or
     its own tag, and only for a listener the talker was not told of: a SUB or
-    PEER refresh that adds nobody sends nothing, and neither does a listener
+    PEER refresh that adds nobody sends no GRANT (since v1.6 an unchanged SUB
+    gets its leg the live spurts' CLAIM and TALKING, choice 32), and neither
+    does a listener
     the last GRANT to the talker's leg for this spurt already named (a member
     back after a partition, a second leg of a member already reached). The
     relay keeps that GRANT per client leg, not per spurt: a GRANT goes to a
@@ -1015,14 +1173,91 @@ rule open or a rule failed the gate, v1 chose:
       window but cannot close it: a phone may key at any moment, and the
       relay's settle window ends the race only for claims it holds.
 
+32. **A relay refreshes a listener on an unchanged SUB** (v1.6). A phone plays
+    a spurt only after a verified CLAIM, and needs its profile from the GRANT
+    or a TALKING; that conservative reading stays. A listener that lost
+    either could not play the spurt until the relay's next heartbeat, up to
+    2 s of a talker's words. The listener now re-sends its current SUB (5.7)
+    and the relay answers an unchanged SUB with the late joiner's pairs for
+    every live spurt on the leg's voice channels (5.4, SUB). **No wire
+    change:** the SUB, CLAIM and TALKING are v1's, and a v0.6.0 relay simply
+    renews the lease. **Bounds:** once per `sub_refresh_min_ms` (250 ms) per
+    leg, whatever the SUB rate, so a phone's burst of SUBs costs at most one
+    pair per live spurt per 250 ms on its leg. A late joiner's pairs start the
+    same clock, since they are the same bytes. A SUB that finds nothing live
+    starts no wait, so a phone's lease renewal never delays a refresh it
+    needs a moment later. Watch channels are left out (their legs get no
+    frames to play), and so are the leg's own spurts and spurts whose profile
+    is still 0, as for a late joiner. **What "unchanged" means:** the same
+    set of (channel tag, member tag, mode); the carrier is not compared, as a
+    phone that moves from TCP to BLE has not listed anything new. A changed
+    list keeps v1.5's paths: the late joiner's pairs for channels newly
+    listed and the late listener's GRANT, and no refresh of a channel it
+    already listed. **Cost:** a phone's periodic lease renewal now also gets
+    the pairs of whatever is live on its voice channels (168 + 18 B a
+    spurt, once per renewal). In C++, 8 B a leg and two counters,
+    `sizeof(Relay<>)` 72,528 to 72,608 B. **Helper:** each floor's
+    `needs_refresh` (Kotlin `needsRefresh`) gives step 2 of 5.7, so hosts
+    judge "cannot play" alike; the timing stays the host's. **Considered and
+    not done:** a new message to repeat a spurt's key context. The refresh
+    gives the same repair with v1's messages; the message type is left for a
+    later version if the refresh proves too coarse. **The simulator:** the
+    refresh shifts its random stream (phones renew their lease every 20 s),
+    so it was judged by section 7's sweep, seeds 1-200 on both topologies
+    against v1.5: no gated count rose significantly (convergence violations
+    in 9 runs of 400 at v1.5 and 4 at v1.6; short-stall frees 5 and 6,
+    one-sided exact p = 0.5; every other gated count 0 in both).
+33. **Timers and bounds are settings** (v1.6). A deployment's requirements
+    may ask for a faster floor than v1's timers give: a claim retried at the
+    carrier's slot period rather than every 600 ms, a shorter settle cap, a
+    tighter lateness bound per carrier. The cores now take them as settings
+    (section 3.1), with today's values as the defaults: `SETTLE_CAP_MS`,
+    `REMOTE_HOLD_MS`, `CLAIM_RETRY_MS`, `CLAIM_SENDS` and `LATE_MS` for the
+    floor; `TALKING_EVERY_MS`, `FRAME_MAX_AGE_MS` and `CLAIM_MAX_AGE_MS` for
+    the relay. **No default changes**: shorter timers lose more talkers to
+    board stalls (choice 8, section 9), so they shrink only where a
+    deployment has bounded its stalls below them. The lost and resume bounds
+    stay fixed for the same reason. **Checked when built**: the remote hold
+    is coupled to the claim retry and to the settle cap (section 3.1), and a
+    set that breaks either, or a range, is refused in one line rather than
+    left to fail in the field. **The simulator** (section 7) takes the floor
+    settings for every node of a run (`python/sim.py --claim-retry-ms
+    --settle-cap-ms --remote-hold-ms`), and its convergence bounds follow the
+    run's settle cap and heartbeat. **Cost:** none at the defaults; in C++,
+    each floor keeps a copy of its settings (40 B), about 1.3 KB in
+    `Relay<>`.
+
+34. **Admission by measured occupancy** (v1.6). A floor request should be
+    admitted only if the carrier's measured occupancy leaves room for the
+    stream, and refused at once otherwise; a declared bitrate is never used,
+    since carriers' declared bitrates are guesses. A relay now takes each carrier's measured occupancy from its
+    driver (`set_occupancy`, per mille) and refuses a new claim when a carrier
+    it would use reads above `occupancy_max_permille` (5.3). **Which carriers:**
+    the claimer's leg's (its frames come in on it) and every voice leg's on
+    the channel (the frames go out on them); watch legs get no frames and peer
+    links have no carrier in the core, so neither counts. **The refusal** is
+    BUSY `rate_limited` with no holder: a v0.6.0 phone already ends its claim
+    at once on that, where a new reason would be refused and retried as "no
+    relay". No holder's CLAIM goes with it, since the refusal is not about a
+    holder. **Where:** in admission, after the stale and retry checks and
+    before the leg's rate budget, so a retry of a claim already admitted still
+    passes (refusing it could end a spurt already granted), and a refusal
+    spends none of the leg's budget. **Default: no input, admit**, and the
+    threshold defaults to 1000, which nothing reads above: the value is to be
+    set from each carrier's measurements, and this release does not guess
+    one. **Not exempt:** Emergency claims are refused like any other; whether
+    they should pass a full carrier is left open. A
+    phone-hosted relay has no occupancy source and stays at no input. **Cost:**
+    in C++, the occupancy per carrier and a counter, `sizeof(Relay<>)` 72,608
+    to 72,640 B.
+
 ## 9. Not in v1
 
-Open after v1.4 (lateness by media time at the relay and resume on schedule
-are v1.2's, choices 27 and 28; the repeat RELEASE is v1.3's, choice 29; the
-Open after v1.5 (lateness by media time at the relay and resume on schedule
+Open after v1.6 (lateness by media time at the relay and resume on schedule
 are v1.2's, choices 27 and 28; the repeat RELEASE is v1.3's, choice 29; the
 stale CLAIM's age check is v1.4's, choice 30; the late listener's GRANT is
-v1.5's, choice 31):
+v1.5's, choice 31; the refresh, the settings and admission by occupancy are
+v1.6's, choices 32-34):
 
 - **The floor-lost bound's 5 s minimum** (`LOST_MIN_MS`). A lost spurt now
   resumes only on schedule, but still only within 2 s of its loss, and a

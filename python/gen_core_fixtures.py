@@ -70,7 +70,7 @@ def floor_step(f, at, e):
         for k in range(e["count"]):
             acts += f.tick(at + k * e["every"], e.get("settle_ms", 0))
     elif d == "claim":
-        acts = f.claim(at, ev_claim(e))
+        acts = f.claim(at, ev_claim(e), e.get("settle_ms", 0))
     elif d == "key":
         acts = f.key(at, ev_claim(e))
     elif d == "talking":
@@ -93,6 +93,9 @@ def floor_step(f, at, e):
                          e["preempted"])
     elif d == "end":
         acts = f.end(at)
+    elif d == "needs_refresh":
+        acts = []
+        lines.append("refresh " + ("yes" if f.needs_refresh(bytes.fromhex(e["tag"]), e["spurt"]) else "no"))
     else:
         raise ValueError(d)
     out = [fl.fmt_action(a) for a in acts] + lines
@@ -142,9 +145,11 @@ def label_first(a, sa, b, sb):
 def floor_scenarios():
     S = []
 
-    def sc(name, note, steps, role="relay", capacity=4, talkers=64, talk_limit_s=30):
+    def sc(name, note, steps, role="relay", capacity=4, talkers=64, talk_limit_s=30, settings=None):
         S.append({"name": name, "note": note, "role": role, "channel_tag": TAG.hex(), "capacity": capacity,
                   "talkers": talkers, "talk_limit_s": talk_limit_s, "steps": steps})
+        if settings is not None:
+            S[-1]["settings"] = settings
 
     sc("settle_then_grant", "a local claim is held for the settle window, then granted", [
         (0, tick(120)), (10, claim_ev("ayse", 1)), (50, tick(120)), (129, tick(120)), (130, tick(120)),
@@ -390,6 +395,41 @@ def floor_scenarios():
     sc("phone_end", "the user releases the key", [
         (0, own(1)), (100, {"do": "granted", "tag": MTAG["phone"].hex(), "spurt": 1, "profile": 0x50, "limit_s": 30}),
         (900, {"do": "end"}), (950, own(1)), (960, own(2))], role="phone")
+    # v1.6 (choice 33): the timers and bounds as settings. Each scenario pins a
+    # value other than the default; the scenarios above all run on the defaults.
+    sc("settings_phone_claim_retry", "a phone's claim retry and its number of sends are settings: 200 ms and 5 "
+       "sends, so four retries, then it gives up at 1 s (v1.6, choice 33)", [
+        (0, own(1)), (199, tick()), (200, tick()), (400, tick()), (600, tick()), (800, tick()), (999, tick()),
+        (1000, tick()), (1050, tick())], role="phone",
+       settings={"claim_retry_ms": 200, "claim_sends": 5, "remote_hold_ms": 200, "settle_cap_ms": 100})
+    sc("settings_remote_hold", "a relay's remote hold is a setting: 250 ms, so a remote claim with no evidence "
+       "stops holding a local one back at 250 ms, not 600 (v1.6, choice 33)", [
+        (0, claim_ev("deniz", 1, lab, local=False)), (10, claim_ev("ayse", 1, lab)),
+        (120, tick(100)), (249, tick(100)), (250, tick(100)), (300, tick(100))],
+       settings={"remote_hold_ms": 250, "claim_retry_ms": 200, "settle_cap_ms": 100})
+    sc("settings_settle_cap", "the settle window's cap is a setting: at 100 ms a measured 250 ms window is cut to "
+       "100 (v1.6, choice 33)", [
+        (0, tick(250)), (10, dict(claim_ev("ayse", 1), settle_ms=250)), (50, tick(250)), (109, tick(250)),
+        (110, tick(250))],
+       settings={"settle_cap_ms": 100})
+    sc("settings_late_ms", "the lateness bound is a setting: at 400 ms a frame 401 ms behind its schedule does not "
+       "resume a lost spurt and one 400 ms behind does (v1.6, choice 33)", lbw + [
+        (6000, frame_ev("deniz", 1, 3)), (6421, frame_ev("deniz", 1, 30)), (6620, frame_ev("deniz", 1, 31)),
+        (6700, tick())], settings={"late_ms": 400})
+    sc("settings_tight_set", "the simulator's tighter set (claim retry 200 ms, settle cap 100 ms, remote hold "
+       "200 ms) on a relay: a local claim's 250 ms window is cut to 100 ms, and a remote claim with no evidence "
+       "that orders first holds it back until 200 ms (v1.6, choice 33)", [
+        (0, claim_ev("deniz", 1, lab, local=False)), (10, dict(claim_ev("ayse", 1, lab), settle_ms=250)),
+        (100, tick(250)), (199, tick(250)), (200, tick(250)), (210, tick(250))],
+       settings={"claim_retry_ms": 200, "settle_cap_ms": 100, "remote_hold_ms": 200})
+    nr = lambda name, spurt: {"do": "needs_refresh", "tag": MTAG[name].hex(), "spurt": spurt}  # noqa: E731
+    sc("phone_needs_refresh", "a listener's late-entry check (v1.6, choice 32): a frame's spurt needs a refresh "
+       "with no record, or with a record whose profile is still 0; not once a TALKING gave the profile, not for the "
+       "phone's own spurt, and not for a spurt that has ended here", [
+        (0, nr("ayse", 3)), (10, claim_ev("ayse", 3, local=False)), (20, nr("ayse", 3)),
+        (30, frame_ev("ayse", 3, 0)), (40, nr("ayse", 3)), (50, talking_ev("ayse", 3, 0x30)), (60, nr("ayse", 3)),
+        (70, nr("ayse", 4)), (80, own(1)), (90, nr("phone", 1)), (100, release_ev("ayse", 3)), (110, nr("ayse", 3)),
+        (120, release_ev("deniz", 5)), (130, nr("deniz", 5))], role="phone")
     return S
 
 
@@ -397,7 +437,8 @@ def build_floor():
     out = []
     for s in floor_scenarios():
         counters = fl.Counters(s["talkers"])
-        f = fl.Floor(s["role"], bytes.fromhex(s["channel_tag"]), counters, s["capacity"], s["talk_limit_s"])
+        f = fl.Floor(s["role"], bytes.fromhex(s["channel_tag"]), counters, s["capacity"], s["talk_limit_s"],
+                     floor_settings(s.get("settings")))
         steps = []
         clock = 0
         for at, e in s["steps"]:
@@ -410,13 +451,18 @@ def build_floor():
     fixture = {
         "note": ("lxpt floor core v1 (spec/floor-v1.md). Generated by python/gen_core_fixtures.py from the Python "
                  "reference; every value is a TEST value. Each scenario builds one Floor (role, channel_tag, "
-                 "capacity, talk_limit_s) over Counters of 'talkers' entries, then runs its steps in order: 'do' "
+                 "capacity, talk_limit_s, and 'settings' if present: the FloorSettings fields it sets, the rest at "
+                 "their defaults) over Counters of 'talkers' entries, then runs its steps in order: 'do' "
                  "names the event, 'at' is the clock in ms, the other fields are its inputs (byte fields as hex). "
                  "'expect' is every line the step produced: the floor actions in order, then 'forward'/'drop' for a "
-                 "frame and 'new'/'seen' for a release, then 'holder <who>/<spurt>' or 'holder -'."),
+                 "frame, 'new'/'seen' for a release and 'refresh yes|no' for needs_refresh (v1.6), then "
+                 "'holder <who>/<spurt>' or 'holder -'. "
+                 "'settings_checks': FloorSettings built from 'settings' over the defaults, and the verdict: 'ok', or "
+                 "the code of the refusal ('range' or 'coupling')."),
         "version": 1,
         "constants": constants(),
         "scenarios": out,
+        "settings_checks": settings_checks("floor"),
     }
     return json.dumps(fixture, indent=1, ensure_ascii=True) + "\n"
 
@@ -431,6 +477,77 @@ def constants():
             "talking_every_ms": rl.TALKING_EVERY_MS, "yield_again_ms": rl.YIELD_AGAIN_MS,
             "frame_max_age_ms": rl.FRAME_MAX_AGE_MS, "emergency_every_ms": rl.EMERGENCY_EVERY_MS,
             "late_ms": fl.LATE_MS, "reanchor_after": rl.REANCHOR_AFTER}
+
+
+FLOOR_SETTINGS = ("settle_cap_ms", "remote_hold_ms", "claim_retry_ms", "claim_sends", "late_ms")
+RELAY_SETTINGS = ("talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms",
+                  "occupancy_max_permille")
+
+
+def floor_settings(d):
+    """A scenario's FloorSettings: the fields it sets over the defaults; None with none."""
+    if d is None:
+        return None
+    return fl.FloorSettings(**{k: d[k] for k in FLOOR_SETTINGS if k in d})
+
+
+def relay_settings(d):
+    """A scenario's RelaySettings (its floor's fields too); None with none."""
+    if d is None:
+        return None
+    return rl.RelaySettings(floor_settings(d) or fl.FloorSettings(), **{k: d[k] for k in RELAY_SETTINGS if k in d})
+
+
+def settings_verdict(kind, d):
+    """'ok', or the code of the SettingsError that refuses the set."""
+    try:
+        (floor_settings if kind == "floor" else relay_settings)(d)
+        return "ok"
+    except fl.SettingsError as e:
+        return e.code
+
+
+def settings_checks(kind):
+    """Settings each core must take or refuse with the same code (section 3.1)."""
+    floor_cases = [
+        ("defaults", {}),
+        ("tight_set", {"claim_retry_ms": 200, "settle_cap_ms": 100, "remote_hold_ms": 200}),
+        ("hold_equal_to_retry", {"claim_retry_ms": 450, "remote_hold_ms": 450}),
+        ("hold_shorter_than_retry", {"remote_hold_ms": 599}),
+        ("retry_longer_than_hold", {"claim_retry_ms": 601}),
+        ("hold_not_past_settle_cap", {"settle_cap_ms": 300, "remote_hold_ms": 300, "claim_retry_ms": 300}),
+        ("hold_just_past_settle_cap", {"settle_cap_ms": 300, "remote_hold_ms": 301, "claim_retry_ms": 300}),
+        ("settle_cap_zero", {"settle_cap_ms": 0}),
+        ("settle_cap_negative", {"settle_cap_ms": -1}),
+        ("claim_sends_zero", {"claim_sends": 0}),
+        ("claim_sends_one", {"claim_sends": 1}),
+        ("claim_sends_255", {"claim_sends": 255}),
+        ("claim_sends_256", {"claim_sends": 256}),
+        ("late_ms_zero", {"late_ms": 0}),
+        ("late_ms_at_the_top", {"late_ms": 60000}),
+        ("late_ms_past_the_top", {"late_ms": 60001}),
+        ("remote_hold_zero", {"remote_hold_ms": 0, "claim_retry_ms": 1, "settle_cap_ms": 0}),
+        ("claim_retry_zero", {"claim_retry_ms": 0}),
+    ]
+    relay_cases = [
+        ("defaults", {}),
+        ("tight_set", {"claim_retry_ms": 200, "settle_cap_ms": 100, "remote_hold_ms": 200, "talking_every_ms": 1000,
+                       "frame_max_age_ms": 200, "claim_max_age_ms": 400}),
+        ("floor_coupling", {"remote_hold_ms": 500}),
+        ("talking_every_zero", {"talking_every_ms": 0}),
+        ("frame_max_age_zero", {"frame_max_age_ms": 0}),
+        ("frame_max_age_past_the_top", {"frame_max_age_ms": 60001}),
+        ("claim_max_age_one", {"claim_max_age_ms": 1}),
+        ("claim_max_age_negative", {"claim_max_age_ms": -5}),
+        ("sub_refresh_min_zero", {"sub_refresh_min_ms": 0}),
+        ("sub_refresh_min_negative", {"sub_refresh_min_ms": -1}),
+        ("occupancy_max_zero", {"occupancy_max_permille": 0}),
+        ("occupancy_max_at_the_top", {"occupancy_max_permille": 1000}),
+        ("occupancy_max_past_the_top", {"occupancy_max_permille": 1001}),
+        ("occupancy_max_negative", {"occupancy_max_permille": -1}),
+    ]
+    return [{"name": n, "settings": d, "error": settings_verdict(kind, d)}
+            for n, d in (floor_cases if kind == "floor" else relay_cases)]
 
 
 # --- the relay fixture -----------------------------------------------------------------
@@ -497,6 +614,11 @@ def relay_step(r, at, e):
     if d == "admit":
         ok, acts = r.admit_claim(at, e["leg"], bytes.fromhex(e["hex"]), e.get("rx", at))
         return ["admit " + ("ok" if ok else "no")] + [rl.fmt_relay_action(a) for a in acts]
+    if d == "counts":
+        return ["counts " + " ".join("%s=%d" % kv for kv in r.counts())]
+    if d == "occupancy":
+        r.set_occupancy(e["carrier"], e["permille"])
+        return []
     if d == "client":
         acts = r.client(at, e["leg"], bytes.fromhex(e["hex"]), e.get("rx", at), e.get("verified", False))
     elif d == "peer":
@@ -549,13 +671,15 @@ def claim_steps(at, leg, data):
 def relay_scenarios():
     S = []
 
-    def sc(name, note, steps, limits=None, talk_limit_s=30):
+    def sc(name, note, steps, limits=None, talk_limit_s=30, settings=None):
         lim = limits or {}
         S.append({"name": name, "note": note, "relay_hash": h("this relay", 16).hex(),
                   "limits": {"channels": lim.get("channels", 32), "legs": lim.get("legs", 8),
                              "peers": lim.get("peers", 4), "spurts": lim.get("spurts", 4),
                              "dedup": lim.get("dedup", 128), "talkers": lim.get("talkers", 64)},
                   "talk_limit_s": talk_limit_s, "steps": steps})
+        if settings is not None:
+            S[-1]["settings"] = settings
 
     subs = [(0, C(0, m_sub([("ayse", "ops", "voice")]))), (0, C(1, m_sub([("deniz", "ops", "voice")]))),
             (0, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")])))]
@@ -686,7 +810,8 @@ def relay_scenarios():
     sc("late_listener_memory", "the last GRANT is kept per client leg and forgotten with it: a listener named "
        "before costs no GRANT, one the talker's leg forgot does (leg_down, lease expiry); a peer's summary that "
        "expired counts again from nothing; one SUB or one PEER growing two channels gives a GRANT on each, in tag "
-       "order (v1.5, choice 31)", sorted(mem + keep, key=lambda x: x[0]), talk_limit_s=200)
+       "order (v1.5, choice 31); since v1.6 an unchanged SUB during the live spurt also gets its leg the spurt's "
+       "CLAIM and TALKING (choice 32)", sorted(mem + keep, key=lambda x: x[0]), talk_limit_s=200)
     sc("late_listener_before_the_first_frame", "a listener joins after the GRANT but before any frame of the "
        "spurt has arrived: that GRANT may have been lost, and the talker's phone may still be claiming, so the GRANT "
        "the listener is owed waits for the spurt's first frame, which proves the first one got through (v1.5, "
@@ -845,6 +970,135 @@ def relay_scenarios():
         + [(1000 * k, T()) for k in range(1, 9)] + [(9000, C(0, m_release("ayse", 1))),
                                                      (9200, C(0, m_release("ayse", 1)))])
 
+    # v1.6 (choice 32): an unchanged SUB during a live spurt re-sends its CLAIM and
+    # TALKING, at most once per 250 ms per leg. Ayse talks on ops from leg 0; Deniz
+    # (leg 1) listens; Emre (leg 2) watches ops and listens on medic.
+    live = subs + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (60, C(0, m_frame("ayse", 1, 0)))]
+    counts = {"do": "counts"}
+    sc("refresh_within_a_live_spurt", "a listener's unchanged SUB during a live spurt gets the spurt's CLAIM then "
+       "a TALKING, as a late joiner does: it lost one of them and cannot play the frames (v1.6, choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (100, counts),
+        (400, C(1, m_sub([("deniz", "ops", "voice")]))), (400, counts)])
+    sc("refresh_rate_limited", "a leg's refreshes are at most one per 250 ms: over the limit an unchanged SUB "
+       "renews the lease and sends nothing; a late joiner's CLAIM and TALKING start the same clock (v1.6, "
+       "choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (200, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (349, C(1, m_sub([("deniz", "ops", "voice")]))), (350, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (500, C(3, m_sub([("cmd", "ops", "voice")]))), (600, C(3, m_sub([("cmd", "ops", "voice")]))),
+        (750, C(3, m_sub([("cmd", "ops", "voice")]))), (750, counts),
+        (800, {"do": "leg_down", "leg": 3}), (810, C(3, m_sub([("cmd", "ops", "voice")]))),
+        (820, C(3, m_sub([("cmd", "ops", "voice")]))), (820, counts)])
+    sc("refresh_with_nothing_live", "an unchanged SUB with no live spurt on its voice channels sends nothing and "
+       "counts nothing, and still renews the lease; a spurt live only on a channel the leg watches gives nothing "
+       "either (v1.6, choice 32)", subs + [
+        (30000, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (30000, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")]))), (30000, counts), (60000, T())]
+        + claim_steps(60010, 0, m_claim("ayse", 1)) + [
+        (60010, T()), (60100, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")]))), (60100, counts)])
+    sc("refresh_from_the_talkers_own_leg", "the talker's own unchanged SUB gets nothing of its own spurt, only "
+       "another live spurt on a channel it lists as voice (v1.6, choice 32)", subs + [
+        (5, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")])))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (60, C(0, m_frame("ayse", 1, 0))),
+        (100, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")]))), (100, counts)]
+        + claim_steps(200, 2, m_claim("emre", 1, room="medic")) + [(200, T()),
+        (250, C(2, m_frame("emre", 1, 0, room="medic"))),
+        (500, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")]))), (500, counts)])
+    sc("refresh_not_on_a_changed_list", "a SUB that changes the leg's list keeps v1.5's behaviour: the late joiner's "
+       "CLAIM and TALKING for channels newly listed and the late listener's GRANT, but no refresh of a channel it "
+       "already listed (v1.6, choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice"), ("deniz", "medic", "voice")]))),
+        (500, C(2, m_sub([("emre", "ops", "voice"), ("emre", "medic", "voice")]))),
+        (900, C(1, m_sub([("deniz", "ops", "voice")], "ble"))), (900, counts)])
+
+    # v1.6 (choice 33): the relay's timers and bounds, and its floors', as settings.
+    sc("settings_relay_timers", "a relay's settle cap (100 ms), heartbeat (1 s), frame age bound (200 ms) and "
+       "CLAIM age bound (600 ms) are settings: granted 100 ms after the claim though the peer's round trip is "
+       "250 ms, heartbeats every second, a frame 201 ms old not forwarded and one 200 ms old forwarded, a CLAIM "
+       "received 601 ms before admission refused and one 600 ms old admitted and taken (v1.6, choice 33; the "
+       "same bound on receipt is settings_claim_age_on_receipt)", subs + [
+        (0, {"do": "peer_up", "index": 0, "rtt_ms": 250}), (0, T()),
+        (5, P(0, m_peer("north", [("ops", False, ["farid"])])))] + claim_steps(10, 0, m_claim("ayse", 1)) + [
+        (109, T()), (110, T()), (200, C(0, m_frame("ayse", 1, 3))), (500, C(0, m_frame("ayse", 1, 8), rx=299)),
+        (560, C(0, m_frame("ayse", 1, 9), rx=360)), (1109, T()), (1110, T()), (2110, T()),
+        (3000, C(0, m_release("ayse", 1))), (3100, A(1, m_claim("deniz", 1), rx=2499)),
+        (3100, A(1, m_claim("deniz", 1), rx=2500)), (3100, C(1, m_claim("deniz", 1), rx=2500)), (3200, T())],
+       settings={"settle_cap_ms": 100, "talking_every_ms": 1000, "frame_max_age_ms": 200, "claim_max_age_ms": 600})
+    sc("settings_claim_age_on_receipt", "the CLAIM age bound is a setting on receipt too, not only at admission: "
+       "a client's CLAIM handed in 601 ms after it was received is dropped and one 600 ms old is taken, against "
+       "a bound of 600 ms (v1.6, choice 33)", subs + [
+        (100, A(1, m_claim("deniz", 1))), (701, C(1, m_claim("deniz", 1), rx=100)),
+        (800, C(1, m_claim("deniz", 1), rx=200)), (800, T())], settings={"claim_max_age_ms": 600})
+    sc("settings_relay_evidence_age", "the frame age bound (200 ms here) is a setting for a remote spurt's "
+       "evidence too: a FRAME and a TALKING 201 ms old do not make a pending spurt live, a FRAME 200 ms old does; "
+       "the live action then starts the heartbeat at the setting (1 s: once a fresh TALKING gives the profile, "
+       "none 999 ms after the live action, one at 1000 ms) (v1.6, "
+       "choice 33)", subs + [
+        (0, {"do": "peer_up", "index": 0, "rtt_ms": 20}), (0, T()),
+        (5, P(0, m_peer("north", [("ops", False, ["farid"])]))),
+        (100, P(0, m_claim("farid", 3))), (1000, P(0, m_frame("farid", 3, 0), rx=799)),
+        (1000, P(0, m_talking("farid", 3), rx=799)), (1000, T()), (1001, P(0, m_frame("farid", 3, 1), rx=801)),
+        (1100, P(0, m_talking("farid", 3))), (1100, T()), (2000, T()), (2001, T())],
+       settings={"frame_max_age_ms": 200, "talking_every_ms": 1000})
+    sc("settings_sub_refresh_min", "the refresh's rate limit is a setting: at 100 ms an unchanged SUB 99 ms after "
+       "a refresh is held back, one 100 ms after is answered (v1.6, choices 32 and 33)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (199, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (200, C(1, m_sub([("deniz", "ops", "voice")]))), (200, counts)], settings={"sub_refresh_min_ms": 100})
+    sc("refresh_skips_an_unknown_profile", "a live spurt whose profile is still 0 (a remote spurt made live by a "
+       "FRAME before any TALKING) is not refreshed, as a late joiner gets none of it; once a TALKING gives the "
+       "profile, an unchanged SUB gets its CLAIM and TALKING (v1.6, choice 32)", subs + [
+        (0, {"do": "peer_up", "index": 0, "rtt_ms": 20}), (0, T()),
+        (5, P(0, m_peer("north", [("ops", False, ["farid"])]))),
+        (100, P(0, m_claim("farid", 3))), (200, P(0, m_frame("farid", 3, 0))), (200, T()),
+        (300, C(1, m_sub([("deniz", "ops", "voice")]))), (300, counts),
+        (400, P(0, m_talking("farid", 3))), (400, T()),
+        (700, C(1, m_sub([("deniz", "ops", "voice")]))), (700, counts)])
+    sc("settings_relay_late_ms", "a relay's lateness bound is a setting: at 400 ms a live spurt's frame 401 ms "
+       "behind its schedule is not forwarded, one 400 ms behind is (v1.6, choice 33)", subs
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [
+        (10, T()), (100, C(0, m_frame("ayse", 1, 0))), (160, C(0, m_frame("ayse", 1, 1))),
+        (620, C(0, m_frame("ayse", 1, 2))), (681, C(0, m_frame("ayse", 1, 3)))], settings={"late_ms": 400})
+
+    # v1.6 (choice 34): admission by measured occupancy.
+    occ = lambda carrier, permille: {"do": "occupancy", "carrier": carrier, "permille": permille}  # noqa: E731
+    ble1 = (0, C(1, m_sub([("deniz", "ops", "voice")], "ble")))
+    sc("occupancy_refused_above_threshold", "a new claim is refused at once with BUSY rate_limited and no holder "
+       "when a carrier it would use reads above the threshold: here a voice leg's on the channel (the listener's "
+       "BLE), 701 against 700 (the host hands a refused claim in no further); counted, not charged to "
+       "the leg's rate budget, and no holder's CLAIM "
+       "even while a spurt is live (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 701))]
+        + [(10, A(0, m_claim("ayse", 1))), (10, counts), (20, occ("ble", 650))]
+        + claim_steps(30, 0, m_claim("ayse", 1)) + [(30, T()), (40, occ("ble", 900)),
+        (50, A(1, m_claim("deniz", 1))), (50, counts)],
+       settings={"occupancy_max_permille": 700})
+    gf2 = (0, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")], "gfsk")))
+    sc("occupancy_watch_leg_not_counted", "a watch leg's carrier is not one a claim would use (watch legs get no "
+       "frames): a busy GFSK carrier with only a watch leg on the channel admits the claim (v1.6, choice 34)",
+       subs + [gf2, (5, occ("gfsk", 900))] + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (10, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_claimer_off_voice", "the claimer's own leg's carrier counts even when that leg is not subscribed "
+       "to the channel as voice: a claimer watching the channel on a busy GFSK carrier is refused, though every "
+       "voice leg on the channel is on an idle carrier (v1.6, choice 34)",
+       subs + [gf2, (5, occ("gfsk", 900)), (10, A(2, m_claim("emre", 1))), (10, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_admitted_at_or_below", "a claim is admitted with its carriers at the threshold (700), with a "
+       "busy carrier no leg on the channel uses, and as a retry of a spurt already admitted whatever the "
+       "occupancy (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 700)), (5, occ("gfsk", 1000))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, occ("ble", 1000))]
+        + claim_steps(610, 0, m_claim("ayse", 1)) + claim_steps(700, 2, m_claim("emre", 1, room="medic"))
+        + [(700, T()), (700, counts)], settings={"occupancy_max_permille": 700})
+    sc("occupancy_no_input", "no input means admit: none given, one cleared with null, one cleared with a "
+       "negative value, and the default threshold (1000) refuses nothing (v1.6, choice 34)", subs + [ble1]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, C(0, m_release("ayse", 1))),
+        (30, occ("ble", 900)), (40, occ("ble", None))]
+        + claim_steps(1100, 1, m_claim("deniz", 1)) + [(1100, T()), (1200, C(1, m_release("deniz", 1))),
+        (1300, occ("ip", 950)), (1310, occ("ip", -1))]
+        + claim_steps(2400, 0, m_claim("ayse", 2)) + [(2400, T()), (2400, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_default_threshold", "at the default threshold (1000) a carrier at 1000 per mille, or reported "
+       "past it, is not above it: admitted (v1.6, choice 34)", subs + [(5, occ("ip", 1000))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, C(0, m_release("ayse", 1))),
+        (30, occ("ip", 5000))] + claim_steps(1100, 1, m_claim("deniz", 1)) + [(1100, T()), (1100, counts)])
+
     for name, trace in sim_traces():
         sc(name, "a trace recorded at this relay in python/sim.py's fixture run", trace)
         S[-1]["recorded"] = True
@@ -919,7 +1173,7 @@ def build_relay():
         if s["name"].startswith("sim_R"):
             hash_ = sim_relay_hash(s["name"])
             s["relay_hash"] = hash_.hex()
-        r = rl.Relay(hash_, rl.Limits(**lim), s["talk_limit_s"])
+        r = rl.Relay(hash_, rl.Limits(**lim), s["talk_limit_s"], relay_settings(s.get("settings")))
         steps = []
         recorded = s.pop("recorded", False)
         clock = 0
@@ -938,15 +1192,20 @@ def build_relay():
         "note": ("lxpt relay core v1 (spec/floor-v1.md section 5). Generated by python/gen_core_fixtures.py from the "
                  "Python reference; every value is a TEST value and every signature a filler (the host verifies "
                  "before the core sees a CLAIM or RELEASE). Each scenario builds one Relay (relay_hash, limits, "
-                 "talk_limit_s) and runs its steps in order: 'do' is admit, client, peer, tick, leg_down, peer_up, "
-                 "peer_rtt or peer_down; 'at' is the clock in ms; 'hex' the bytes received; 'rx' when they were "
+                 "talk_limit_s, and 'settings' if present: the RelaySettings and FloorSettings fields it sets, the "
+                 "rest at their defaults) and runs its steps in order: 'do' is admit, client, peer, tick, leg_down, "
+                 "peer_up, peer_rtt, peer_down, occupancy ('carrier' and 'permille', null clearing it; v1.6) or counts "
+                 "(the line 'counts <name>=<n> ...', the relay's counters in a fixed order; v1.6); 'at' is the clock in ms; 'hex' the bytes received; 'rx' when they were "
                  "received if not 'at'. 'expect' is every line the step produced, in order: 'admit ok|no' for an "
                  "admit, 'send c<leg>|p<peer> <hex>' and 'note <channel tag> <floor action>'. Scenarios named "
                  "sim_R<n> are traces recorded at relay n of python/sim.py's fixture run. A 'ticks' step is a run of "
-                 "'count' ticks 'every' ms apart from 'at', none of which produced a line."),
+                 "'count' ticks 'every' ms apart from 'at', none of which produced a line. 'settings_checks': "
+                 "RelaySettings built from 'settings' over the defaults, and the verdict: 'ok', or the code of the "
+                 "refusal ('range' or 'coupling')."),
         "version": 1,
         "constants": constants(),
         "scenarios": out,
+        "settings_checks": settings_checks("relay"),
     }
     return json.dumps(fixture, indent=1, ensure_ascii=True) + "\n"
 

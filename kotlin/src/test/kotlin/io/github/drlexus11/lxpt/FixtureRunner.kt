@@ -311,8 +311,31 @@ class FixtureRunner(fixture: File) {
         check(Profile.MQ.codec2PayloadLen == null && Profile.HQ.codec2PayloadLen == null, "codec2: none on Opus")
         f["codec_payloads"].arr().forEach { v ->
             val p = name(v["profile"], Profile.entries.toTypedArray()) { it.wireName }
-            val got = err { Wire.checkPayload(p, v["hex"].hex()) }
+            val red = v["redundancy"] == true
+            val got = err { Wire.checkPayload(p, v["hex"].hex(), red) }
             check(got == v["error"], "codec payload ${v["name"]}: $got"); record("codec_payloads/${v["name"]}", got)
+        }
+        f["codec_redundant"].arr().forEach { v ->
+            val p = name(v["profile"], Profile.entries.toTypedArray()) { it.wireName }
+            val prev = v["previous"]?.hex()
+            val got = try {
+                Wire.redundantPayload(p, prev, v["current"].hex()).hex()
+            } catch (x: WireException) {
+                x.code
+            }
+            val want = if (v["error"] == "ok") v["payload"] else v["error"]
+            check(got == want, "codec redundant ${v["name"]}: $got"); record("codec_redundant/${v["name"]}", got)
+        }
+        f["codec_split"].arr().forEach { v ->
+            val p = name(v["profile"], Profile.entries.toTypedArray()) { it.wireName }
+            val got = try {
+                val (prev, cur) = Wire.splitPayload(p, v["hex"].hex(), v["redundancy"] == true)
+                (prev?.hex() ?: "-") + "|" + cur.hex()
+            } catch (x: WireException) {
+                x.code
+            }
+            val want = if (v["error"] == "ok") ((v["previous"] as String?) ?: "-") + "|" + v["current"] else v["error"]
+            check(got == want, "codec split ${v["name"]}: $got"); record("codec_split/${v["name"]}", got)
         }
     }
 

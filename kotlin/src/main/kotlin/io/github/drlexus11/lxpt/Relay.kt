@@ -34,7 +34,36 @@ class RelayLimits(
     val talkers: Int = 64,
 )
 
-class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val talkLimitS: Int = Floor.TALK_LIMIT_S) {
+/**
+ * The relay's timers and bounds that a host may set (v1.6, choice 33), each defaulting
+ * to the constant in [Relay], and the floor settings its channels' floors run with.
+ * Checked when built: an invalid set throws [SettingsException], in one line
+ * (`spec/floor-v1.md` section 3.1).
+ */
+data class RelaySettings(
+    val floor: FloorSettings = FloorSettings(),
+    val talkingEveryMs: Long = Relay.TALKING_EVERY_MS,
+    val frameMaxAgeMs: Long = Relay.FRAME_MAX_AGE_MS,
+    val claimMaxAgeMs: Long = Relay.CLAIM_MAX_AGE_MS,
+    val subRefreshMinMs: Long = Relay.SUB_REFRESH_MIN_MS,
+    val occupancyMaxPermille: Int = Relay.OCCUPANCY_MAX_PERMILLE,
+) {
+    init {
+        for ((name, v) in listOf("talking_every_ms" to talkingEveryMs, "frame_max_age_ms" to frameMaxAgeMs,
+            "claim_max_age_ms" to claimMaxAgeMs)) {
+            if (v !in 1L..60000L) throw SettingsException("range", "lxpt relay settings: $name is $v, must be 1..60000")
+        }
+        if (subRefreshMinMs !in 0L..60000L)
+            throw SettingsException("range", "lxpt relay settings: sub_refresh_min_ms is $subRefreshMinMs, must be 0..60000")
+        if (occupancyMaxPermille !in 0..1000)
+            throw SettingsException("range", "lxpt relay settings: occupancy_max_permille is $occupancyMaxPermille, must be 0..1000")
+    }
+}
+
+class Relay(
+    relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val talkLimitS: Int = Floor.TALK_LIMIT_S,
+    val settings: RelaySettings = RelaySettings(),
+) {
     companion object {
         const val SUB_LEASE_MS = 60000L
         const val PEER_EVERY_MS = 5000L
@@ -43,6 +72,9 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         const val YIELD_AGAIN_MS = 1000L
         const val FRAME_MAX_AGE_MS = 500L
         const val CLAIM_MAX_AGE_MS = 1200L // a CLAIM older than this when processed is dropped (choice 30)
+        const val SUB_REFRESH_MIN_MS = 250L // a leg's unchanged SUB re-sends live spurts at most this often (choice 32)
+        /** Admission by measured occupancy (choice 34): 1000 refuses nothing; the threshold is the deployment's, from measurements. */
+        const val OCCUPANCY_MAX_PERMILLE = 1000
         // Lateness by media time (floor-v1.md section 5): a live spurt's frame more
         // than LATE_MS behind its schedule is a backlog and is never forwarded. The
         // floor keeps the schedule (Floor.keepSchedule, with the re-anchor) for relays
@@ -71,8 +103,8 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         val channels = LinkedHashMap<Bk, Pair<Boolean, List<ByteArray>>>()
     }
 
-    private class Chan(val tag: ByteArray, counters: Counters, limits: RelayLimits, talkLimitS: Int) {
-        val floor = Floor(FloorRole.RELAY, tag, counters, limits.spurts, talkLimitS)
+    private class Chan(val tag: ByteArray, counters: Counters, limits: RelayLimits, talkLimitS: Int, settings: FloorSettings) {
+        val floor = Floor(FloorRole.RELAY, tag, counters, limits.spurts, talkLimitS, settings)
     }
 
     private class LegOn(val index: Int, val leg: Leg, val entry: SubEntry)
@@ -85,6 +117,38 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
 
     private val granted = arrayOfNulls<Granted>(limits.legs)
     private val admitted = Array(limits.legs) { longArrayOf(Floor.NEVER, Floor.NEVER) }
+
+    /** Per client leg, when a SUB of its last got it the live spurts' CLAIM and TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32). */
+    private val pairedAt = LongArray(limits.legs) { Floor.NEVER }
+
+    /** Counters a host reads: unchanged SUBs answered with a refresh, and those the rate limit left unanswered (choice 32). */
+    var subRefreshes = 0L
+        private set
+    var subRefreshesLimited = 0L
+        private set
+
+    /** New claims refused by measured occupancy (choice 34). */
+    var occupancyRefused = 0L
+        private set
+
+    /** Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input. */
+    private val occupancy = HashMap<Carrier, Int>()
+
+    /**
+     * The measured channel occupancy of [carrier], per mille, from its driver (v1.6, choice
+     * 34). Null or negative clears it (no input: admit); above 1000 counts as 1000. A new
+     * claim is refused when a carrier it would use reads above occupancy_max_permille.
+     */
+    fun setOccupancy(carrier: Carrier, permille: Int?) {
+        if (permille == null || permille < 0) occupancy.remove(carrier) else occupancy[carrier] = minOf(permille, 1000)
+    }
+
+    /** The highest occupancy of the carriers a new claim on [tag] from [leg] would use: the claimer's leg's and every voice leg's on the channel; null with no input. */
+    private fun occupancyFor(tag: ByteArray, leg: Int): Int? {
+        val carriers = legsOn(tag, true).map { it.leg.carrier }.toMutableSet()
+        legs[leg]?.let { carriers.add(it.carrier) }
+        return carriers.mapNotNull { occupancy[it] }.maxOrNull()
+    }
     private val peers = Array(limits.peers) { PeerSlot() }
     private val channels = HashMap<Bk, Chan>()
     private val counters = Counters(limits.talkers)
@@ -110,7 +174,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         val k = Bk(tag)
         val ch = channels[k]
         if (ch == null && create && channels.size < limits.channels) {
-            val c = Chan(tag.copyOf(), counters, limits, talkLimitS)
+            val c = Chan(tag.copyOf(), counters, limits, talkLimitS, settings.floor)
             channels[k] = c
             return c
         }
@@ -278,7 +342,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
                     sendGrant(ch, rec)
                     pairToClients(ch, rec)
                     pairToPeers(ch, rec, -1)
-                    rec.hbNext = now + TALKING_EVERY_MS
+                    rec.hbNext = now + settings.talkingEveryMs
                 }
                 "regrant" -> {
                     grantFields(ch, rec, false)
@@ -290,7 +354,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
                     send('c', rec.src, busy(ch, rec.tag, rec.spurt, h, BusyReason.BUSY))
                 }
                 "live" -> {
-                    rec.hbNext = now + TALKING_EVERY_MS
+                    rec.hbNext = now + settings.talkingEveryMs
                     rec.announce = true
                 }
                 "yield" -> if (rec.local) {
@@ -327,8 +391,8 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
      * Returns (whether the host should verify it and pass it on, actions).
      */
     fun admitClaim(now: Long, leg: Int, data: ByteArray, rx: Long = now): Pair<Boolean, List<RelayAction>> {
-        // A copy received more than CLAIM_MAX_AGE_MS ago: refused, and not counted (choice 30).
-        if (now - rx > CLAIM_MAX_AGE_MS) return Pair(false, take())
+        // A copy received more than claimMaxAgeMs ago: refused, and not counted (choice 30).
+        if (now - rx > settings.claimMaxAgeMs) return Pair(false, take())
         val ok = admit(now, leg, data)
         return Pair(ok, take())
     }
@@ -340,6 +404,13 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         val last = counters.last(ch.tag, who(m.publicKey))
         if (last != null && m.spurt < last) return false
         if (last != null && m.spurt == last) return true
+        val occ = occupancyFor(ch.tag, leg)
+        if (occ != null && occ > settings.occupancyMaxPermille) {
+            // Admission by measured occupancy (choice 34): refused at once, no holder.
+            occupancyRefused++
+            send('c', leg, busy(ch, m.talkerTag, m.spurt, null, BusyReason.RATE_LIMITED))
+            return false
+        }
         val adm = admitted[leg]
         if (now - adm[0] < 1000) {
             val holder = ch.floor.holder()
@@ -369,6 +440,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
     fun legDown(now: Long, leg: Int): List<RelayAction> {
         legs[leg] = null
         granted[leg] = null
+        pairedAt[leg] = Floor.NEVER
         admitted[leg][0] = Floor.NEVER
         admitted[leg][1] = Floor.NEVER
         return take()
@@ -402,7 +474,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         when (m) {
             is Sub -> if (!fromPeer) onSub(now, idx, m)
             is Peer -> if (fromPeer) onPeer(now, idx, m)
-            is Claim -> if (fromPeer || now - rx <= CLAIM_MAX_AGE_MS) onClaim(now, kind, idx, m, data, verified) // a client's held back: stale (choice 30)
+            is Claim -> if (fromPeer || now - rx <= settings.claimMaxAgeMs) onClaim(now, kind, idx, m, data, verified) // a client's held back: stale (choice 30)
             is Frame -> onFrame(now, kind, idx, m, data, rx)
             is Release -> onRelease(now, kind, idx, m, data)
             is Talking -> if (fromPeer) onTalking(now, m, rx)
@@ -424,18 +496,58 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
             leg.entries.add(e)
         }
         legs[i] = leg
+        if (old != null && entrySet(leg) == entrySet(old)) {
+            refresh(now, i, leg) // an unchanged list: nothing is new on it (choice 32)
+            return
+        }
+        var paired = false
         for (k in (seen - before).sorted()) {
             val ch = channels[k]!!
             for (rec in ch.floor.lives()) {
                 if (rec.profile == 0 || (rec.local && rec.src == i)) continue
                 send('c', i, rec.blob)
                 send('c', i, talking(ch, rec))
+                paired = true
             }
         }
+        if (paired) pairedAt[i] = now
         // Late listener (v1.5, choice 31): a voice leg new on the channel.
         for (e in leg.entries.sortedBy { Bk(it.channelTag) }) {
             val k = Bk(e.channelTag)
             if (e.mode == SubMode.VOICE && k !in voiceBefore) regrantFor(channels[k]!!, listOf(e.memberTag), i)
+        }
+    }
+
+    /** A leg's list as a set of (channel, member tag, mode); the carrier is not compared (choice 32). */
+    private fun entrySet(leg: Leg) = leg.entries.map { Triple(Bk(it.channelTag), Bk(it.memberTag), it.mode) }.toSet()
+
+    /**
+     * A SUB from leg [i] whose list is unchanged: its listener may have lost a live
+     * spurt's CLAIM or TALKING and cannot play it (v1.6, choice 32). The CLAIM then a
+     * TALKING of each live spurt with a known profile on every channel the leg lists as
+     * voice, in tag order, but its own; as a late joiner gets them. At most once per
+     * sub_refresh_min_ms per leg; with nothing live, or over the limit, the SUB only
+     * renewed the lease.
+     */
+    private fun refresh(now: Long, i: Int, leg: Leg) {
+        val pairs = ArrayList<Pair<Chan, SpurtRec>>()
+        for (e in leg.entries.sortedBy { Bk(it.channelTag) }) {
+            if (e.mode != SubMode.VOICE) continue
+            val ch = channels[Bk(e.channelTag)]!!
+            for (rec in ch.floor.lives()) {
+                if (rec.profile != 0 && !(rec.local && rec.src == i)) pairs.add(ch to rec)
+            }
+        }
+        if (pairs.isEmpty()) return
+        if (now - pairedAt[i] < settings.subRefreshMinMs) {
+            subRefreshesLimited++
+            return
+        }
+        pairedAt[i] = now
+        subRefreshes++
+        for ((ch, rec) in pairs) {
+            send('c', i, rec.blob)
+            send('c', i, talking(ch, rec))
         }
     }
 
@@ -520,7 +632,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         if (named != null && (named.local != (kind == 'c') || (named.local && idx != named.src))) return
         // Stale evidence never makes a spurt live: a backlog is not a talker.
         if (named != null && (named.state == SpurtState.PENDING || named.state == SpurtState.KNOWN) &&
-            now - rx > FRAME_MAX_AGE_MS
+            now - rx > settings.frameMaxAgeMs
         ) return
         val key = m.channelTag + m.talkerTag + Channel.be32(m.spurt) +
             byteArrayOf((m.seq ushr 8).toByte(), m.seq.toByte()) + m.mac.copyOf(4)
@@ -550,7 +662,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         // A late frame is held back somewhere (a stalled pass, a socket buffer): a
         // backlog, not voice. It still counts as heard, as a stale one does; it is
         // only not forwarded. The floor judged it on the spurt's schedule.
-        if (!forward || rec == null || rec.lastLate || now - rx > FRAME_MAX_AGE_MS) return
+        if (!forward || rec == null || rec.lastLate || now - rx > settings.frameMaxAgeMs) return
         toClients(ch, data, true, if (kind == 'c') idx else -1, rec)
         for (j in peersOn(ch.tag, true)) {
             if ((kind == 'p' && j == idx) || (!rec.local && j == rec.src)) continue
@@ -576,7 +688,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
     private fun onTalking(now: Long, m: Talking, rx: Long) {
         val ch = channels[Bk(m.channelTag)] ?: return
         // A stale TALKING (queued through a pass) says nothing about now; the next heartbeat will.
-        if (now - rx > FRAME_MAX_AGE_MS) return
+        if (now - rx > settings.frameMaxAgeMs) return
         val h = m.holder ?: return
         val (actions, rec) = ch.floor.talking(now, h.talkerTag, h.spurt, m.profile.code, m.talkLimitS)
         apply(now, ch, actions)
@@ -603,6 +715,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
             if (leg != null && now >= leg.leaseUntil) {
                 legs[i] = null
                 granted[i] = null
+                pairedAt[i] = Floor.NEVER
             }
         }
         for (p in peers) {
@@ -615,7 +728,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
             apply(now, ch, ch.floor.tick(now, settle(ch.tag)))
             for (rec in ch.floor.lives()) {
                 if (now < rec.hbNext) continue
-                rec.hbNext = now + TALKING_EVERY_MS
+                rec.hbNext = now + settings.talkingEveryMs
                 pairToClients(ch, rec)
                 pairToPeers(ch, rec, if (rec.local) -1 else rec.src)
             }

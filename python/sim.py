@@ -29,7 +29,7 @@ sys.path.insert(0, str(HERE))
 from lxpt import floor as fl  # noqa: E402
 from lxpt import wire  # noqa: E402
 from lxpt.channel import ChannelKeys, channel_id  # noqa: E402
-from lxpt.relay import FRAME_MAX_AGE_MS, Limits, Relay  # noqa: E402
+from lxpt.relay import FRAME_MAX_AGE_MS, Limits, Relay, RelaySettings  # noqa: E402
 
 TICK_MS = 50
 # Convergence, after T (both claims known everywhere): a node must decide within
@@ -37,9 +37,17 @@ TICK_MS = 50
 # and whatever the losses, every node must show the winner by ABSOLUTE_MS (one
 # settle window, three heartbeats, half a second of delivery). Reported: how
 # many took longer than one heartbeat (ONE_HEARTBEAT_MS).
+# The bounds follow the run's settings (v1.6): the settle cap and the heartbeat
+# period; at the defaults they are 350, 2800 and 6800 ms.
 DECIDE_MS = 300 + 50
 ONE_HEARTBEAT_MS = 300 + 2000 + 500
 ABSOLUTE_MS = 300 + 3 * 2000 + 500
+
+
+def bounds(rs):
+    """(DECIDE_MS, ONE_HEARTBEAT_MS, ABSOLUTE_MS) for RelaySettings rs."""
+    cap, hb = rs.floor.settle_cap_ms, rs.talking_every_ms
+    return cap + TICK_MS, cap + hb + 500, cap + 3 * hb + 500
 FRAME_MS = {"hq": 60, "mq": 60, "lbw": 200, "vlbw": 320, "ulbw": 400}
 STALLS_S = (2, 5, 18)
 
@@ -302,7 +310,7 @@ class RelayNode:
 
 
 class PhoneNode:
-    def __init__(self, net, log, name, relay_name, carrier, channels, keys, cid_of):
+    def __init__(self, net, log, name, relay_name, carrier, channels, keys, cid_of, settings=None):
         self.net, self.log, self.name, self.relay_name = net, log, name, relay_name
         self.carrier = carrier
         self.public_key = H("phone key " + name, 64)
@@ -310,7 +318,7 @@ class PhoneNode:
         self.counters = fl.Counters(64)
         self.channels = channels  # channel tags
         self.keys = keys
-        self.floors = {t: fl.Floor("phone", t, self.counters, 8) for t in channels}
+        self.floors = {t: fl.Floor("phone", t, self.counters, 8, settings=settings) for t in channels}
         self.member = {t: keys[t].member_tag(self.who) for t in channels}
         self.alive = True
         self.spurt = 0
@@ -498,7 +506,10 @@ class PhoneNode:
 
 class Mesh:
     def __init__(self, seed, rtt_ms=60, topology="triangle", loss=0.10, dup=0.03, trace=False,
-                 narrow_phone=True):
+                 narrow_phone=True, settings=None):
+        # v1.6: one RelaySettings for the run; its floor settings go to every
+        # relay's floors and every phone's (a channel-wide profile).
+        self.settings = settings if settings is not None else RelaySettings()
         self.rng = random.Random(seed)
         self.net = Net(self.rng)
         self.log = Log()
@@ -517,7 +528,7 @@ class Mesh:
         self.relays = []
         for i in range(3):
             tr = [] if trace else None
-            r = RelayNode(self.net, self.log, "R%d" % i, Relay(H("relay %d" % i, 16), Limits()), tr)
+            r = RelayNode(self.net, self.log, "R%d" % i, Relay(H("relay %d" % i, 16), Limits(), 30, self.settings), tr)
             if trace:
                 self.traces[r.name] = tr
             self.relays.append(r)
@@ -527,7 +538,8 @@ class Mesh:
             for pi in ps:
                 chans = [self.A] + ([self.B] if pi in (0, 3, 6, 7) else [])
                 carrier = "ble" if (narrow_phone and pi == 7) else "ip"
-                p = PhoneNode(self.net, self.log, "P%d" % pi, "R%d" % ri, carrier, chans, self.keys, None)
+                p = PhoneNode(self.net, self.log, "P%d" % pi, "R%d" % ri, carrier, chans, self.keys, None,
+                              self.settings.floor)
                 self.phones.append(p)
         self.phone = {p.name: p for p in self.phones}
         for p in self.phones:
@@ -788,6 +800,7 @@ def lost_first_grant(m, w, l_, n, t_known):
           the loser's relay's remote hold);
     and, in both, the node never showed the loser more than DECIDE_MS after its first
     evidence of the winner: past that, it is a convergence failure like any other."""
+    DECIDE_MS = bounds(getattr(m, "settings", None) or RelaySettings())[0]
     hist = m.log.holder.get((n, w["tag"]), [])
     ev = [t for t in m.log.evidence.get((n, w["tag"], w["ref"]), []) if t >= t_known]
     if ev and any(ref == l_["ref"] and ev[0] + DECIDE_MS < ht < w["stop_at"] for ht, _, ref in hist):
@@ -801,6 +814,8 @@ def lost_first_grant(m, w, l_, n, t_known):
 
 
 def evaluate(m):
+    DECIDE_MS, ONE_HEARTBEAT_MS, ABSOLUTE_MS = bounds(m.settings)
+    SETTLE_CAP_MS, LATE_MS = m.settings.floor.settle_cap_ms, m.settings.floor.late_ms
     log = m.log
     sessions = m.sessions()
     by_ref = {s["ref"]: s for s in sessions}
@@ -939,7 +954,7 @@ def evaluate(m):
             kl = log.known.get((r.name, tag, l_["ref"]))
             if kw is None or kl is None:
                 continue
-            t0 = max(kw, kl) + fl.SETTLE_CAP_MS + TICK_MS
+            t0 = max(kw, kl) + SETTLE_CAP_MS + TICK_MS
             notes = log.notes.get((r.name, tag), [])
             t1 = min([n[0] for n in notes if n[0] > t0 and n[3] in (w["ref"], l_["ref"])
                       and n[2] in ("ended", "lost")] + [w["stop_at"]])
@@ -995,7 +1010,7 @@ def evaluate(m):
                 # most LATE_MS after its talker sent it. The relay judges against its
                 # best offset, which is never earlier than the send schedule, so
                 # such a frame is on schedule there too. A backlog is not back.
-                back = any(t < rx < t + fl.RESUME_WINDOW_MS and rx - log.sent.get((ref, sq), rx) <= fl.LATE_MS
+                back = any(t < rx < t + fl.RESUME_WINDOW_MS and rx - log.sent.get((ref, sq), rx) <= LATE_MS
                            for rx, sq in log.frame_seq.get((rname, ref), []))
                 later = [x for x in notes if x[3] == ref and x[0] > t]
                 resumed = [x[0] for x in later if x[2] == "resumed"]
@@ -1075,7 +1090,7 @@ def evaluate(m):
         for r in m.relays:
             for ft, sq in log.fwd_seq.get((r.name, h["ref"]), []):
                 sent = log.sent.get((h["ref"], sq))
-                if sent is not None and h0 <= sent < h1 and ft - sent > fl.LATE_MS + 500:
+                if sent is not None and h0 <= sent < h1 and ft - sent > LATE_MS + 500:
                     res["hold_late_forwards"] += 1
                     res["details"].append(("held frame forwarded late", r.name, held_p, sq, sent, ft))
                     break
@@ -1175,8 +1190,8 @@ def evaluate(m):
     return res
 
 
-def run(seed, rtt_ms=60, topology="triangle", duration_ms=360000, trace=False, acts=True):
-    m = Mesh(seed, rtt_ms=rtt_ms, topology=topology, trace=trace)
+def run(seed, rtt_ms=60, topology="triangle", duration_ms=360000, trace=False, acts=True, settings=None):
+    m = Mesh(seed, rtt_ms=rtt_ms, topology=topology, trace=trace, settings=settings)
     PhoneNode.verified_whos = frozenset({m.phone["P5"].who})
     m.start()
     schedule(m, random.Random(seed * 7919 + 1), duration_ms, acts)
@@ -1198,12 +1213,25 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--quick", action="store_true", help="3 seeds instead of 10")
     ap.add_argument("--json", help="also write the numbers here")
+    ap.add_argument("--settle-cap-ms", type=int, default=fl.SETTLE_CAP_MS, help="floor setting (v1.6)")
+    ap.add_argument("--remote-hold-ms", type=int, default=fl.REMOTE_HOLD_MS, help="floor setting (v1.6)")
+    ap.add_argument("--claim-retry-ms", type=int, default=fl.CLAIM_RETRY_MS, help="floor setting (v1.6)")
+    ap.add_argument("--claim-max-age-ms", type=int, default=None, help="relay setting (v1.6)")
     a = ap.parse_args()
+    try:
+        fs = fl.FloorSettings(settle_cap_ms=a.settle_cap_ms, remote_hold_ms=a.remote_hold_ms,
+                              claim_retry_ms=a.claim_retry_ms)
+        settings = RelaySettings(fs) if a.claim_max_age_ms is None else \
+            RelaySettings(fs, claim_max_age_ms=a.claim_max_age_ms)
+    except fl.SettingsError as e:
+        print(e, file=sys.stderr)
+        return 2
+    print("settings:", settings.as_dict())
     seeds = list(range(1, 4) if a.quick else range(1, 11))
     total, conv, over, details = {}, [], [], []
     for topo in ("triangle", "line"):
         for seed in seeds:
-            _, r = run(seed, topology=topo)
+            _, r = run(seed, topology=topo, settings=settings)
             details += [(topo, seed) + d for d in r.pop("details")]
             details += [(topo, seed, "dead contest") + d for d in r.pop("dead_details")]
             r.pop("lost_first_grant_details")
@@ -1219,7 +1247,7 @@ def main():
     for rtt in (20, 60, 120, 200, 300, 450, 600):
         c = st = cc = cs = dd = db = dg = 0
         for seed in seeds:
-            _, r = run(100 + seed, rtt_ms=rtt, duration_ms=240000, acts=False)
+            _, r = run(100 + seed, rtt_ms=rtt, duration_ms=240000, acts=False, settings=settings)
             c += r["contests"]
             st += r["contests_settled"]
             cc += r["cross_contests"]
@@ -1245,7 +1273,8 @@ def main():
                                row["cross_relay"], row["cross_share"], row["dead"], row["dead_behind_holder"],
                                row["dead_given_up"]))
     if a.json:
-        Path(a.json).write_text(json.dumps({"totals": total, "sweep": sweep}, indent=1, sort_keys=True) + "\n")
+        Path(a.json).write_text(json.dumps({"settings": settings.as_dict(), "totals": total, "sweep": sweep}, indent=1,
+                                           sort_keys=True) + "\n")
     failed = [k for k in GATED if total.get(k, 0)]
     for d in details[:20]:
         print("  violation:", d)

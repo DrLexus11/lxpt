@@ -93,21 +93,50 @@ def codec_payload_len(profile):
     return None if c is None else c[1] * c[2]
 
 
-def check_payload(profile, payload):
+def check_payload(profile, payload, redundancy=False):
     """Refuses a FRAME payload the profile cannot carry: a Codec2 payload of another
-    length (an LXST mode byte left in, or bit-packed 700C) or an empty or oversize Opus one."""
+    length (an LXST mode byte left in, or bit-packed 700C) or an empty or oversize Opus one.
+    `redundancy`: the channel's Codec2 single-loss redundancy is on (spec "Codec2
+    redundancy"), so a Codec2 payload of exactly twice the length is taken too; off, it
+    is refused as before. Opus profiles ignore it."""
     if profile not in PROFILE_CODES:
         raise WireError("field")
     n = len(payload)
     want = codec_payload_len(profile)
     if want is not None:
-        if n != want:
+        if n != want and not (redundancy and n == 2 * want):
             raise WireError("field")
         return
     if n == 0:
         raise WireError("field")
     if n > FRAME_MAX_PAYLOAD:
         raise WireError("oversize")
+
+
+def redundant_payload(profile, previous, current):
+    """The payload of a FRAME on a channel with Codec2 redundancy on: the previous
+    FRAME's codec payload, then this one's (spec "Codec2 redundancy"). `previous` is
+    None for seq 0, which carries a zero-filled previous half. Codec2 profiles only;
+    each half must be the profile's exact payload length."""
+    want = codec_payload_len(profile) if profile in PROFILE_CODES else None
+    if want is None or len(current) != want:
+        raise WireError("field")
+    if previous is None:
+        previous = bytes(want)
+    elif len(previous) != want:
+        raise WireError("field")
+    return bytes(previous) + bytes(current)
+
+
+def split_payload(profile, payload, redundancy):
+    """A received Codec2 payload as (previous, current): `previous` is the carried
+    previous FRAME's codec payload, or None for a single payload. Refuses what
+    check_payload refuses; an Opus payload is (None, payload)."""
+    check_payload(profile, payload, redundancy)
+    want = codec_payload_len(profile)
+    if want is None or len(payload) == want:
+        return None, bytes(payload)
+    return bytes(payload[:want]), bytes(payload[want:])
 
 
 CARRIERS = {1: "ip", 2: "ble", 3: "gfsk", 4: "halow"}

@@ -23,9 +23,9 @@ import hashlib
 
 from . import wire
 from .floor import (KNOWN, LATE_MS, LIVE, NEVER, PENDING, REANCHOR_AFTER, YIELDED, Claim, Counters, Floor,  # noqa: F401
-                    can_preempt, fmt_action)
+                    FloorSettings, SettingsError, _need, can_preempt, fmt_action)
 
-__all__ = ["Relay", "Limits"]
+__all__ = ["Relay", "Limits", "RelaySettings"]
 
 SUB_LEASE_MS = 60000
 PEER_EVERY_MS = 5000
@@ -33,6 +33,11 @@ PEER_LOST_MS = 15000
 TALKING_EVERY_MS = 2000
 FRAME_MAX_AGE_MS = 500
 CLAIM_MAX_AGE_MS = 1200  # a client's CLAIM older than this when processed is dropped (v1.4, choice 30)
+SUB_REFRESH_MIN_MS = 250  # a leg's unchanged SUB re-sends live spurts at most this often (v1.6, choice 32)
+# Admission by measured occupancy (v1.6, choice 34): a new claim is refused when a
+# carrier it would use is busier than this, per mille. 1000 refuses nothing: the
+# threshold is the deployment's, set from measurements.
+OCCUPANCY_MAX_PERMILLE = 1000
 # Lateness by media time (floor-v1.md section 5): a live spurt's frame more than
 # LATE_MS behind its schedule is a backlog and is never forwarded. The floor keeps
 # the schedule (floor.keep_schedule, with the re-anchor) for relays and phones
@@ -42,6 +47,43 @@ EMERGENCY_EVERY_MS = 10000
 YIELD_AGAIN_MS = 1000
 NARROW = ("ble", "gfsk")
 CODEC2 = ("ulbw", "vlbw", "lbw")
+
+
+class RelaySettings:
+    """The relay's timers and bounds that a host may set (v1.6, choice 33), each
+    defaulting to the constant above, and the floor settings its channels'
+    floors run with. Checked when built: an invalid set raises SettingsError,
+    in one line (spec/floor-v1.md section 3.1)."""
+
+    __slots__ = ("floor", "talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms",
+                 "occupancy_max_permille")
+
+    def __init__(self, floor=None, talking_every_ms=TALKING_EVERY_MS, frame_max_age_ms=FRAME_MAX_AGE_MS,
+                 claim_max_age_ms=CLAIM_MAX_AGE_MS, sub_refresh_min_ms=SUB_REFRESH_MIN_MS,
+                 occupancy_max_permille=OCCUPANCY_MAX_PERMILLE):
+        self.floor = floor if floor is not None else FloorSettings()
+        self.talking_every_ms = talking_every_ms
+        self.frame_max_age_ms = frame_max_age_ms
+        self.claim_max_age_ms = claim_max_age_ms
+        self.sub_refresh_min_ms = sub_refresh_min_ms
+        self.occupancy_max_permille = occupancy_max_permille
+        self.check()
+
+    def check(self):
+        """Raises SettingsError unless the set is valid (section 3.1)."""
+        _need(isinstance(self.floor, FloorSettings), "range", "lxpt relay settings: floor must be a FloorSettings")
+        self.floor.check()
+        for name, lo, hi in (("talking_every_ms", 1, 60000), ("frame_max_age_ms", 1, 60000),
+                             ("claim_max_age_ms", 1, 60000), ("sub_refresh_min_ms", 0, 60000),
+                             ("occupancy_max_permille", 0, 1000)):
+            v = getattr(self, name)
+            _need(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi, "range",
+                  "lxpt relay settings: %s is %r, must be %d..%d" % (name, v, lo, hi))
+
+    def as_dict(self):
+        d = {k: getattr(self, k) for k in self.__slots__ if k != "floor"}
+        d.update(self.floor.as_dict())
+        return d
 
 
 class Limits:
@@ -85,13 +127,16 @@ class _Peer:
 class _Channel:
     __slots__ = ("tag", "floor")
 
-    def __init__(self, tag, counters, limits, talk_limit_s):
+    def __init__(self, tag, counters, limits, talk_limit_s, settings):
         self.tag = tag
-        self.floor = Floor("relay", tag, counters, limits.spurts, talk_limit_s)
+        self.floor = Floor("relay", tag, counters, limits.spurts, talk_limit_s, settings)
 
 
 class Relay:
-    def __init__(self, relay_hash, limits=None, talk_limit_s=30):
+    def __init__(self, relay_hash, limits=None, talk_limit_s=30, settings=None):
+        if settings is not None and not isinstance(settings, RelaySettings):
+            raise TypeError("settings must be a RelaySettings")
+        self.s = settings if settings is not None else RelaySettings()
         self.relay_hash = bytes(relay_hash)
         self.limits = limits or Limits()
         self.talk_limit_s = talk_limit_s
@@ -100,6 +145,15 @@ class Relay:
         # member tags), so a late listener it named already costs no GRANT (choice 31).
         self.granted = [None] * self.limits.legs
         self.admitted = [[NEVER, NEVER] for _ in range(self.limits.legs)]
+        # Per client leg, when a SUB of its last got it the live spurts' CLAIM and
+        # TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32).
+        self.paired_at = [NEVER] * self.limits.legs
+        # Counters a host reads: unchanged SUBs answered, and held back by the limit (choice 32).
+        self.sub_refreshes = 0
+        self.sub_refreshes_limited = 0
+        # Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input.
+        self.occupancy = {}
+        self.occupancy_refused = 0
         self.peers = [_Peer() for _ in range(self.limits.peers)]
         self.channels = {}
         self.counters = Counters(self.limits.talkers)
@@ -127,7 +181,7 @@ class Relay:
     def _channel(self, tag, create):
         ch = self.channels.get(tag)
         if ch is None and create and len(self.channels) < self.limits.channels:
-            ch = _Channel(tag, self.counters, self.limits, self.talk_limit_s)
+            ch = _Channel(tag, self.counters, self.limits, self.talk_limit_s, self.s.floor)
             self.channels[tag] = ch
         return ch
 
@@ -296,7 +350,7 @@ class Relay:
                 self._send_grant(ch, rec)
                 self._pair_to_clients(ch, rec)
                 self._pair_to_peers(ch, rec, -1)
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
             elif kind == "regrant":
                 self._grant_fields(ch, rec, False)
                 self._send_grant(ch, rec)
@@ -304,7 +358,7 @@ class Relay:
                 self._send("c", rec.src, other.blob)
                 self._send("c", rec.src, self._busy(ch, rec, other))
             elif kind == "live":
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
                 rec.announce = True
             elif kind == "yield" and rec.local:
                 rec.nudge_at = now
@@ -331,12 +385,12 @@ class Relay:
 
     def admit_claim(self, now, leg, data, rx=None):
         """The cheap check on a client's CLAIM, before its signature is verified:
-        refuse a copy received more than CLAIM_MAX_AGE_MS before ``now`` (``rx``,
+        refuse a copy received more than claim_max_age_ms (CLAIM_MAX_AGE_MS unless set) before ``now`` (``rx``,
         when it was received; v1.4, choice 30) silently and without counting it,
         refuse a stale spurt silently, let a retry through, and admit at most
         two new claims per channel per second (else BUSY rate_limited).
         Returns (whether the host should verify it and pass it on, actions)."""
-        if rx is not None and now - rx > CLAIM_MAX_AGE_MS:
+        if rx is not None and now - rx > self.s.claim_max_age_ms:
             return False, self._take()
         return self._admit(now, leg, data), self._take()
 
@@ -355,6 +409,14 @@ class Relay:
             return False
         if last is not None and m["spurt"] == last:
             return True
+        occ = self._occupancy_for(ch.tag, leg)
+        if occ is not None and occ > self.s.occupancy_max_permille:
+            # Admission by measured occupancy (choice 34): refused at once, no holder.
+            self.occupancy_refused += 1
+            self._send("c", leg, wire.encode({
+                "type": "busy", "channel_tag": ch.tag, "talker_tag": m["talker_tag"], "spurt": m["spurt"],
+                "reason": "rate_limited", "holder": None}))
+            return False
         adm = self.admitted[leg]
         if now - adm[0] < 1000:
             holder = ch.floor.holder()
@@ -379,10 +441,38 @@ class Relay:
         self._rx(now, "p", index, data, now if rx is None else rx, verified)
         return self._take()
 
+    def counts(self):
+        """The relay's counters, (name, value) in a fixed order."""
+        return [("sub_refreshes", self.sub_refreshes), ("sub_refreshes_limited", self.sub_refreshes_limited),
+                ("occupancy_refused", self.occupancy_refused)]
+
+    def set_occupancy(self, carrier, permille):
+        """The measured channel occupancy of a carrier ("ip", "ble", "gfsk",
+        "halow"), per mille, from its driver (v1.6, choice 34). None or a negative
+        value clears it (no input: admit); above 1000 counts as 1000. A new claim
+        is refused when a carrier it would use reads above occupancy_max_permille."""
+        if carrier not in wire.CARRIER_CODES:
+            raise ValueError("lxpt relay: unknown carrier %r" % (carrier,))
+        if permille is None or permille < 0:
+            self.occupancy.pop(carrier, None)
+        else:
+            self.occupancy[carrier] = min(int(permille), 1000)
+
+    def _occupancy_for(self, tag, leg):
+        """The highest measured occupancy of the carriers a new claim on tag from
+        leg would use: the claimer's leg's and every voice leg's on the channel.
+        None when none of them has an input."""
+        carriers = {i_leg.carrier for _, i_leg, _, _ in self._legs_on(tag, True)}
+        if self.legs[leg] is not None:
+            carriers.add(self.legs[leg].carrier)
+        vals = [self.occupancy[c] for c in carriers if c in self.occupancy]
+        return max(vals) if vals else None
+
     def leg_down(self, now, leg):
         """The TCP slot or BLE peer was released: its subscription goes at once."""
         self.legs[leg] = None
         self.granted[leg] = None
+        self.paired_at[leg] = NEVER
         self.admitted[leg] = [NEVER, NEVER]
         return self._take()
 
@@ -421,7 +511,7 @@ class Relay:
             # socket backlog) is dropped: a fresher copy is behind it if the phone is
             # still claiming, and if not, granting it would hold the floor for nobody
             # (choice 30). A peer's is not: a peer sends again only on its heartbeat.
-            if from_peer or now - rx <= CLAIM_MAX_AGE_MS:
+            if from_peer or now - rx <= self.s.claim_max_age_ms:
                 self._on_claim(now, kind, idx, m, data, verified)
         elif t == "frame":
             self._on_frame(now, kind, idx, m, data, rx)
@@ -434,6 +524,7 @@ class Relay:
 
     def _on_sub(self, now, i, m):
         old = self.legs[i]
+        old_entries = set(old.entries) if old is not None else None
         before = set(e[0] for e in old.entries) if old is not None else set()
         voice_before = set(e[0] for e in old.entries if e[2] == "voice") if old is not None else set()
         leg = _Leg()
@@ -447,6 +538,10 @@ class Relay:
             seen.add(tag)
             leg.entries.append((tag, e["member_tag"], e["mode"]))
         self.legs[i] = leg
+        if old_entries is not None and set(leg.entries) == old_entries:
+            self._refresh(now, i, leg)  # an unchanged list: nothing is new on it (choice 32)
+            return
+        paired = False
         for tag in sorted(seen - before):
             ch = self.channels[tag]
             for rec in ch.floor.lives():
@@ -454,10 +549,39 @@ class Relay:
                     continue
                 self._send("c", i, rec.blob)
                 self._send("c", i, self._talking(ch, rec))
+                paired = True
+        if paired:
+            self.paired_at[i] = now
         # Late listener (v1.5, choice 31): a voice leg new on the channel.
         for tag, mtag, mode in sorted(leg.entries):
             if mode == "voice" and tag not in voice_before:
                 self._regrant_for(self.channels[tag], [mtag], i)
+
+    def _refresh(self, now, i, leg):
+        """A SUB from leg i whose channel list is unchanged: its listener may have
+        lost a live spurt's CLAIM or TALKING and cannot play it (v1.6, choice 32).
+        The CLAIM then a TALKING of each live spurt with a known profile on every
+        channel the leg lists as voice, in tag order, but its own; as a late
+        joiner gets them. At most once per sub_refresh_min_ms per leg; with
+        nothing live, or over the limit, the SUB only renewed the lease."""
+        pairs = []
+        for tag, _, mode in sorted(leg.entries):
+            if mode != "voice":
+                continue
+            ch = self.channels[tag]
+            for rec in ch.floor.lives():
+                if rec.profile != 0 and not (rec.local and rec.src == i):
+                    pairs.append((ch, rec))
+        if not pairs:
+            return
+        if now - self.paired_at[i] < self.s.sub_refresh_min_ms:
+            self.sub_refreshes_limited += 1
+            return
+        self.paired_at[i] = now
+        self.sub_refreshes += 1
+        for ch, rec in pairs:
+            self._send("c", i, rec.blob)
+            self._send("c", i, self._talking(ch, rec))
 
     def _regrant_for(self, ch, new_tags, from_leg=-1):
         """A listener has just appeared on ch (new_tags: a SUB's member tag, or a
@@ -539,7 +663,7 @@ class Relay:
         named = ch.floor.find_tag(m["talker_tag"], m["spurt"])
         if named is not None and (named.local != (kind == "c") or (named.local and idx != named.src)):
             return
-        if named is not None and named.state in (PENDING, KNOWN) and now - rx > FRAME_MAX_AGE_MS:
+        if named is not None and named.state in (PENDING, KNOWN) and now - rx > self.s.frame_max_age_ms:
             return  # stale evidence never makes a spurt live: a backlog is not a talker
         key = m["channel_tag"] + m["talker_tag"] + m["spurt"].to_bytes(4, "big") + m["seq"].to_bytes(2, "big") + \
             m["mac"][:4]
@@ -573,7 +697,7 @@ class Relay:
         # A late frame is held back somewhere (a stalled pass, a socket buffer): a
         # backlog, not voice. It still counts as heard, as a stale one does; it is
         # only not forwarded. The floor judged it on the spurt's schedule.
-        if not forward or rec.last_late or now - rx > FRAME_MAX_AGE_MS:
+        if not forward or rec.last_late or now - rx > self.s.frame_max_age_ms:
             return
         self._to_clients(ch, data, True, idx if kind == "c" else -1, rec)
         for j, _ in self._peers_on(ch.tag, True):
@@ -604,7 +728,7 @@ class Relay:
 
     def _on_talking(self, now, j, m, data, rx):
         ch = self.channels.get(m["channel_tag"])
-        if ch is None or now - rx > FRAME_MAX_AGE_MS:
+        if ch is None or now - rx > self.s.frame_max_age_ms:
             return  # a stale TALKING (queued through a pass) says nothing about now; the next heartbeat will
         h = m["holder"]
         actions, rec = ch.floor.talking(now, h["talker_tag"], h["spurt"], wire.PROFILE_CODES[m["profile"]],
@@ -635,6 +759,7 @@ class Relay:
             if leg is not None and now >= leg.lease_until:
                 self.legs[i] = None
                 self.granted[i] = None
+                self.paired_at[i] = NEVER
         for p in self.peers:
             if p.up and p.heard and now - p.last_seen >= PEER_LOST_MS:
                 p.heard = False
@@ -645,7 +770,7 @@ class Relay:
             for rec in ch.floor.lives():
                 if now < rec.hb_next:
                     continue
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
                 self._pair_to_clients(ch, rec)
                 self._pair_to_peers(ch, rec, -1 if rec.local else rec.src)
         for j, p in enumerate(self.peers):

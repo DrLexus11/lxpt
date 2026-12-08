@@ -15,7 +15,7 @@ class FixtureTest {
             File(it).writeText((r.lines + cores.lines).sorted().joinToString("\n") + "\n")
         }
         println("# wire: ${r.checks} checks, ${r.lines.size} cross-check lines")
-        println("# cores: ${cores.checks} checks, ${cores.lines.size} scenarios")
+        println("# cores: ${cores.checks} checks, ${cores.lines.size} cross-check lines")
         assertTrue(r.failures.isEmpty(), r.failures.joinToString("\n"))
         assertTrue(cores.failures.isEmpty(), cores.failures.take(20).joinToString("\n"))
     }

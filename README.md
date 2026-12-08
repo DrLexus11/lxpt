@@ -9,13 +9,13 @@ control, and a short "who is talking" notice for members on narrow carriers.
 
 ## Status
 
-**Wire v1 is implemented.** Since v0.3.1 the spec fixes what a FRAME carries for each codec: one Opus packet, or the exact Codec2 frames libcodec2 writes, with no LXST header (40, 64 and 80 B for ULBW, VLBW and LBW), and `check_payload` refuses anything else. That covers every message (FRAME, CLAIM, GRANT,
+**Wire v1 is implemented.** Since v0.3.1 the spec fixes what a FRAME carries for each codec: one Opus packet, or the exact Codec2 frames libcodec2 writes, with no LXST header (40, 64 and 80 B for ULBW, VLBW and LBW), and `check_payload` refuses anything else. Since v0.7.0 a channel may turn on Codec2 single-loss redundancy: each Codec2 FRAME also carries the previous one's codec payload (80, 128 and 160 B). That is a flag day for the channel, since v0.6.0 talk lines drop those FRAMEs. That covers every message (FRAME, CLAIM, GRANT,
 BUSY, YIELD, RELEASE, TALKING, SUB, PEER and HEARD) and the LoRa NOTICE, along
 with channel ids, tags, per-spurt keys, frame and notice sealing, and claim
 signatures. The format is in [spec/wire-v1.md](spec/wire-v1.md), and
 [fixtures/lxpt_wire_v1.json](fixtures/lxpt_wire_v1.json) pins it.
 
-**The floor and relay cores are implemented (v0.6.0, spec v1.5: a relay re-GRANTs when a listener joins a live spurt).** The floor
+**The floor and relay cores are implemented (v0.7.0, spec v1.6: timers and bounds as settings, a late-entry refresh on an unchanged SUB, and admission by measured occupancy).** The floor
 core decides who talks on one channel: claims, the settle window, GRANT, BUSY,
 YIELD, pre-emption by tier and Emergency, quiet, lost and resume (within a 2 s
 window and only on frames on the talker's schedule: a backlog never takes the
@@ -38,6 +38,10 @@ a short stall, no lost spurt resumed past the window or by a backlog
 no floor held past its bound.
 
 Nothing has run over a radio.
+
+**Not in v0.7.0:** a short Codec2 3200 profile for BLE (no BLE talk path
+exists on phones or boards yet), and a message type that repeats a spurt's
+key context (the late-entry refresh gives that repair with v1's messages).
 
 ## Scope
 

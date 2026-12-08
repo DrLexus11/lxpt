@@ -809,9 +809,42 @@ static void test_codec(const Value& f) {
   for (size_t i = 0; i < f["codec_payloads"].size(); i++) {
     const Value& v = f["codec_payloads"][i];
     const Profile p = named<Profile>(v["profile"], PROFILE_NAMES, PROFILE_CODES, 5);
-    const std::string got = err(check_payload(p, B(v["hex"]).size()));
+    const bool red = v.has("redundancy") && v["redundancy"].b;
+    const std::string got = err(check_payload(p, B(v["hex"]).size(), red));
     check(got == v["error"].s, "codec payload " + v["name"].s + " got " + got);
     record("codec_payloads/" + v["name"].s, got);
+  }
+  for (size_t i = 0; i < f["codec_redundant"].size(); i++) {
+    const Value& v = f["codec_redundant"][i];
+    const Profile p = named<Profile>(v["profile"], PROFILE_NAMES, PROFILE_CODES, 5);
+    const bool has_prev = v["previous"].kind == Value::Str;
+    const Bytes prev = has_prev ? B(v["previous"]) : Bytes();
+    const Bytes cur = B(v["current"]);
+    uint8_t out[2 * FRAME_MAX_PAYLOAD];
+    size_t n = 0;
+    const Error e = redundant_payload(p, has_prev ? prev.data() : nullptr, prev.size(), cur.data(), cur.size(), out,
+                                      sizeof(out), &n);
+    const std::string got = e == Error::Ok ? hex(out, n) : err(e);
+    const std::string want = v["error"].s == "ok" ? v["payload"].s : v["error"].s;
+    check(got == want, "codec redundant " + v["name"].s + " got " + got);
+    record("codec_redundant/" + v["name"].s, got);
+  }
+  for (size_t i = 0; i < f["codec_split"].size(); i++) {
+    const Value& v = f["codec_split"][i];
+    const Profile p = named<Profile>(v["profile"], PROFILE_NAMES, PROFILE_CODES, 5);
+    const Bytes data = B(v["hex"]);
+    const uint8_t* prev = nullptr;
+    const uint8_t* cur = nullptr;
+    size_t cur_len = 0;
+    const Error e = split_payload(p, data.data(), data.size(), v["redundancy"].b, &prev, &cur, &cur_len);
+    const std::string got = e == Error::Ok ? (prev ? hex(prev, cur_len) : std::string("-")) + "|" + hex(cur, cur_len)
+                                           : err(e);
+    const std::string want = v["error"].s == "ok"
+                                 ? (v["previous"].kind == Value::Str ? v["previous"].s : std::string("-")) + "|" +
+                                       v["current"].s
+                                 : v["error"].s;
+    check(got == want, "codec split " + v["name"].s + " got " + got);
+    record("codec_split/" + v["name"].s, got);
   }
 }
 
