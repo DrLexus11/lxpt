@@ -42,6 +42,71 @@ static const int64_t NEVER = -1000000000;  // before any clock the core is given
 static const size_t FLOOR_MAX_SPURTS = 32;  // the most records one floor may be given
 static const size_t ORDER_LEN = 34;
 
+// The floor's timers and bounds that a host may set (v1.6, choice 33), each
+// defaulting to the constant above, so a floor initialised without settings
+// behaves exactly as before. A channel-wide profile: every node of a channel
+// should run the same set, because the claim retry runs on phones and the
+// remote hold on relays (spec/floor-v1.md section 3.1).
+struct FloorSettings {
+  int64_t settle_cap_ms;
+  int64_t remote_hold_ms;
+  int64_t claim_retry_ms;
+  int64_t claim_sends;
+  int64_t late_ms;
+  FloorSettings()
+      : settle_cap_ms(SETTLE_CAP_MS),
+        remote_hold_ms(REMOTE_HOLD_MS),
+        claim_retry_ms(CLAIM_RETRY_MS),
+        claim_sends(CLAIM_SENDS),
+        late_ms(LATE_MS) {}
+};
+
+// A settings check: Ok, or why the set is refused, with one line naming the
+// values (a static string: nothing is formatted or allocated).
+enum class Verdict : uint8_t { Ok, Range, Coupling };
+struct SettingsVerdict {
+  Verdict verdict;
+  const char* message;  // null when Ok
+};
+
+inline const char* verdict_name(Verdict v) {
+  static const char* const n[] = {"ok", "range", "coupling"};
+  return n[uint8_t(v)];
+}
+
+namespace floor_detail {
+inline SettingsVerdict verdict(Verdict v, const char* message) {
+  SettingsVerdict x;
+  x.verdict = v;
+  x.message = message;
+  return x;
+}
+}  // namespace floor_detail
+
+// Whether a set of floor settings is valid (spec/floor-v1.md section 3.1).
+// Floor::init() refuses an invalid set; a host logs the message.
+inline SettingsVerdict check_settings(const FloorSettings& s) {
+  using floor_detail::verdict;
+  if (s.settle_cap_ms < 0 || s.settle_cap_ms > 60000)
+    return verdict(Verdict::Range, "lxpt floor settings: settle_cap_ms must be 0..60000");
+  if (s.remote_hold_ms < 1 || s.remote_hold_ms > 60000)
+    return verdict(Verdict::Range, "lxpt floor settings: remote_hold_ms must be 1..60000");
+  if (s.claim_retry_ms < 1 || s.claim_retry_ms > 60000)
+    return verdict(Verdict::Range, "lxpt floor settings: claim_retry_ms must be 1..60000");
+  if (s.claim_sends < 1 || s.claim_sends > 255)
+    return verdict(Verdict::Range, "lxpt floor settings: claim_sends must be 1..255");
+  if (s.late_ms < 1 || s.late_ms > 60000) return verdict(Verdict::Range, "lxpt floor settings: late_ms must be 1..60000");
+  if (s.remote_hold_ms < s.claim_retry_ms)
+    return verdict(Verdict::Coupling,
+                   "lxpt floor settings: remote_hold_ms is shorter than claim_retry_ms; a remote claim must be held at "
+                   "least one claim retry (floor-v1.md 3.1)");
+  if (s.remote_hold_ms <= s.settle_cap_ms)
+    return verdict(Verdict::Coupling,
+                   "lxpt floor settings: remote_hold_ms is not longer than settle_cap_ms; a remote claim must be held "
+                   "past its relay's settle window (floor-v1.md 3.1)");
+  return verdict(Verdict::Ok, nullptr);
+}
+
 enum class Role : uint8_t { Relay, Phone };
 enum class SpurtState : uint8_t { Free = 0, Pending, Known, Live, Lost, Yielded, Ended };
 enum class Act : uint8_t { Pending, Known, Grant, Regrant, Busy, Live, Yield, Quiet, Unquiet, Lost, Resumed, Ended, Retry };
@@ -177,22 +242,23 @@ inline int64_t frame_ms(uint8_t profile) {
   }
 }
 
-// Whether frame seq of rec, received at rx, is more than LATE_MS behind the
-// spurt's schedule (v1.2). False with no schedule yet (profile unknown, or no
-// frame timed).
-inline bool behind(const SpurtRec& rec, uint16_t seq, int64_t rx) {
+// Whether frame seq of rec, received at rx, is more than late_ms (LATE_MS unless
+// set) behind the spurt's schedule (v1.2). False with no schedule yet (profile
+// unknown, or no frame timed).
+inline bool behind(const SpurtRec& rec, uint16_t seq, int64_t rx, int64_t late_ms = LATE_MS) {
   const int64_t fm = frame_ms(rec.profile);
   if (fm == 0 || !rec.timed) return false;
-  return rx - int64_t(seq) * fm - rec.best_offset > LATE_MS;
+  return rx - int64_t(seq) * fm - rec.best_offset > late_ms;
 }
 
-// A live spurt's frame seq, received at rx: whether it is late (more than LATE_MS
-// behind the schedule), keeping the schedule (v1.2). The first timed frame sets
-// the best offset, an earlier one lowers it; a late frame arriving at least half a
-// frame time after the previous one adds to a run, any other frame ends it, and
-// REANCHOR_AFTER of them re-anchor the schedule on this frame, which is then not
-// late. Without a profile there is nothing to judge by.
-inline bool keep_schedule(SpurtRec& rec, uint16_t seq, int64_t rx) {
+// A live spurt's frame seq, received at rx: whether it is late (more than
+// late_ms, LATE_MS unless set, behind the schedule), keeping the schedule (v1.2).
+// The first timed frame sets the best offset, an earlier one lowers it; a late
+// frame arriving at least half a frame time after the previous one adds to a
+// run, any other frame ends it, and REANCHOR_AFTER of them re-anchor the schedule
+// on this frame, which is then not late. Without a profile there is nothing to
+// judge by.
+inline bool keep_schedule(SpurtRec& rec, uint16_t seq, int64_t rx, int64_t late_ms = LATE_MS) {
   const int64_t fm = frame_ms(rec.profile);
   if (fm == 0) return false;
   const int64_t offset = rx - int64_t(seq) * fm;
@@ -202,7 +268,7 @@ inline bool keep_schedule(SpurtRec& rec, uint16_t seq, int64_t rx) {
     rec.last_arrival = rx - fm;
   }
   if (offset < rec.best_offset) rec.best_offset = offset;
-  bool is_late = offset - rec.best_offset > LATE_MS;
+  bool is_late = offset - rec.best_offset > late_ms;
   rec.late_run = (is_late && rx - rec.last_arrival >= fm / 2) ? uint8_t(rec.late_run + 1) : uint8_t(0);
   if (rec.late_run >= REANCHOR_AFTER) {
     rec.best_offset = offset;
@@ -301,10 +367,13 @@ class Counters {
 class Floor {
  public:
   // `storage` holds `capacity` records (at most FLOOR_MAX_SPURTS); `counters`
-  // may be shared by every floor of a node. False if capacity is out of range.
+  // may be shared by every floor of a node. False if capacity is out of range,
+  // or if check_settings() refuses `settings` (log its message).
   bool init(Role role, const uint8_t channel_tag[TAG_LEN], Counters* counters, SpurtRec* storage, size_t capacity,
-            uint8_t talk_limit_s = TALK_LIMIT_S) {
+            uint8_t talk_limit_s = TALK_LIMIT_S, const FloorSettings& settings = FloorSettings()) {
     if (capacity == 0 || capacity > FLOOR_MAX_SPURTS || !counters || !storage) return false;
+    if (check_settings(settings).verdict != Verdict::Ok) return false;
+    s_ = settings;
     role_ = role;
     memcpy(tag_, channel_tag, TAG_LEN);
     counters_ = counters;
@@ -319,6 +388,7 @@ class Floor {
   }
 
   const uint8_t* channel_tag() const { return tag_; }
+  const FloorSettings& settings() const { return s_; }
 
   // --- lookups ----------------------------------------------------------------------
 
@@ -417,7 +487,7 @@ class Floor {
       }
     } else if (role_ == Role::Relay && !blocker) {
       rec->state = SpurtState::Pending;
-      rec->hold_until = now + REMOTE_HOLD_MS;
+      rec->hold_until = now + s_.remote_hold_ms;
       emit(out, Act::Pending, rec);
     } else {
       rec->state = SpurtState::Known;
@@ -471,7 +541,7 @@ class Floor {
       // never does, however soon it arrives.
       const bool windowed = rec->state == SpurtState::Lost || rec->lost_window;
       const bool late = windowed ? rx - rec->lost_at >= RESUME_WINDOW_MS : now - rec->lost_at >= RESUME_MS;
-      if (int32_t(seq) <= rec->last_seq || late || floor_detail::behind(*rec, seq, rx)) return rec;
+      if (int32_t(seq) <= rec->last_seq || late || floor_detail::behind(*rec, seq, rx, s_.late_ms)) return rec;
       rec->last_seq = seq;
       const SpurtRec* w = holder();
       if (w && floor_detail::before(w, rec)) {
@@ -493,7 +563,7 @@ class Floor {
     if (rec->state != SpurtState::Live) return rec;
     if (rx > rec->last_heard) rec->last_heard = rx;
     if (int32_t(seq) > rec->last_seq) rec->last_seq = seq;
-    rec->last_late = floor_detail::keep_schedule(*rec, seq, rx);
+    rec->last_late = floor_detail::keep_schedule(*rec, seq, rx, s_.late_ms);
     if (rec->quiet) {
       rec->quiet = false;
       emit(out, Act::Unquiet, rec);
@@ -565,9 +635,9 @@ class Floor {
         if (now - r->lost_at >= (r->lost_window ? RESUME_WINDOW_MS : RESUME_MS)) end_rec(now, r, Why::Yielded, out);
       } else if (r->state == SpurtState::Pending && r->own) {
         if (now >= r->retry_at) {
-          if (r->sends < CLAIM_SENDS) {
+          if (r->sends < s_.claim_sends) {
             r->sends++;
-            r->retry_at = now + CLAIM_RETRY_MS;
+            r->retry_at = now + s_.claim_retry_ms;
             emit(out, Act::Retry, r);
           } else {
             end_rec(now, r, Why::GaveUp, out);
@@ -620,7 +690,7 @@ class Floor {
     counters_->advance(now, tag_, c.who, c.spurt);
     rec->state = SpurtState::Pending;
     rec->sends = 1;
-    rec->retry_at = now + CLAIM_RETRY_MS;
+    rec->retry_at = now + s_.claim_retry_ms;
     emit(out, Act::Pending, rec);
   }
 
@@ -674,7 +744,7 @@ class Floor {
 
  private:
   void set_settle(int64_t settle_ms) {
-    settle_ms_ = settle_ms < 0 ? 0 : (settle_ms > SETTLE_CAP_MS ? SETTLE_CAP_MS : settle_ms);
+    settle_ms_ = settle_ms < 0 ? 0 : (settle_ms > s_.settle_cap_ms ? s_.settle_cap_ms : settle_ms);
   }
 
   static void emit(FloorSink& out, Act a, SpurtRec* rec, const SpurtRec* other = nullptr, Why why = Why::None) {
@@ -843,6 +913,7 @@ class Floor {
   bool has_tick_ = false;
   int64_t last_tick_ = 0;
   int64_t settle_ms_ = 0;
+  FloorSettings s_;
 };
 
 }  // namespace lxpt

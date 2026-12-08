@@ -53,6 +53,36 @@ class RelaySink {
   ~RelaySink() {}
 };
 
+// The relay's timers and bounds that a host may set (v1.6, choice 33), each
+// defaulting to the constant above, and the floor settings its channels' floors
+// run with (spec/floor-v1.md section 3.1).
+struct RelaySettings {
+  FloorSettings floor;
+  int64_t talking_every_ms;
+  int64_t frame_max_age_ms;
+  int64_t claim_max_age_ms;
+  RelaySettings()
+      : floor(),
+        talking_every_ms(TALKING_EVERY_MS),
+        frame_max_age_ms(FRAME_MAX_AGE_MS),
+        claim_max_age_ms(CLAIM_MAX_AGE_MS) {}
+};
+
+// Whether a set of relay settings is valid, its floor settings included.
+// Relay::init() refuses an invalid set; a host logs the message.
+inline SettingsVerdict check_settings(const RelaySettings& s) {
+  using floor_detail::verdict;
+  const SettingsVerdict f = check_settings(s.floor);
+  if (f.verdict != Verdict::Ok) return f;
+  if (s.talking_every_ms < 1 || s.talking_every_ms > 60000)
+    return verdict(Verdict::Range, "lxpt relay settings: talking_every_ms must be 1..60000");
+  if (s.frame_max_age_ms < 1 || s.frame_max_age_ms > 60000)
+    return verdict(Verdict::Range, "lxpt relay settings: frame_max_age_ms must be 1..60000");
+  if (s.claim_max_age_ms < 1 || s.claim_max_age_ms > 60000)
+    return verdict(Verdict::Range, "lxpt relay settings: claim_max_age_ms must be 1..60000");
+  return verdict(Verdict::Ok, nullptr);
+}
+
 struct RelayLimits {
   size_t channels, legs, peers, spurts, dedup, talkers;
   RelayLimits() : channels(32), legs(8), peers(4), spurts(4), dedup(128), talkers(64) {}
@@ -62,12 +92,16 @@ template <size_t MaxChannels = 32, size_t MaxLegs = 8, size_t MaxPeers = 4, size
           size_t MaxDedup = 128, size_t MaxTalkers = 64>
 class Relay {
  public:
-  // False if a limit is 0 or past its template maximum.
-  bool init(const uint8_t relay_hash[HASH_LEN], const RelayLimits& lim, uint8_t talk_limit_s = TALK_LIMIT_S) {
+  // False if a limit is 0 or past its template maximum, or if check_settings()
+  // refuses `settings` (log its message).
+  bool init(const uint8_t relay_hash[HASH_LEN], const RelayLimits& lim, uint8_t talk_limit_s = TALK_LIMIT_S,
+            const RelaySettings& settings = RelaySettings()) {
     if (!lim.channels || lim.channels > MaxChannels || !lim.legs || lim.legs > MaxLegs || !lim.peers ||
         lim.peers > MaxPeers || !lim.spurts || lim.spurts > MaxSpurts || lim.spurts > FLOOR_MAX_SPURTS ||
         !lim.dedup || lim.dedup > MaxDedup || !lim.talkers || lim.talkers > MaxTalkers || talk_limit_s == 0)
       return false;
+    if (check_settings(settings).verdict != Verdict::Ok) return false;
+    s_ = settings;
     lim_ = lim;
     memcpy(hash_, relay_hash, HASH_LEN);
     talk_limit_s_ = talk_limit_s;
@@ -90,10 +124,10 @@ class Relay {
   bool admit_claim(int64_t now, size_t leg, const uint8_t* data, size_t len, RelaySink& out) {
     return admit_claim(now, leg, data, len, now, out);
   }
-  // The same, with rx, when the copy was received: one older than CLAIM_MAX_AGE_MS is
+  // The same, with rx, when the copy was received: one older than claim_max_age_ms is
   // refused, and not counted against the leg's admissions (choice 30).
   bool admit_claim(int64_t now, size_t leg, const uint8_t* data, size_t len, int64_t rx, RelaySink& out) {
-    if (now - rx > CLAIM_MAX_AGE_MS) return false;
+    if (now - rx > s_.claim_max_age_ms) return false;
     if (leg >= lim_.legs) return false;
     Claim m;
     if (decode(data, len, &m) != Error::Ok) return false;
@@ -185,7 +219,7 @@ class Relay {
       for (size_t k = 0; k < nl; k++) {
         SpurtRec* rec = ls[k];
         if (now < rec->hb_next) continue;
-        rec->hb_next = now + TALKING_EVERY_MS;
+        rec->hb_next = now + s_.talking_every_ms;
         pair_to_clients(ch, *rec, out);
         pair_to_peers(ch, *rec, rec->local ? -1 : int64_t(rec->src), out);
       }
@@ -202,6 +236,8 @@ class Relay {
       if (!any_leg_on(ch.tag) && !any_peer_on(ch.tag) && ch.floor.empty()) ch.used = false;
     }
   }
+
+  const RelaySettings& settings() const { return s_; }
 
   // For tests and hosts: the floor of a channel, or null.
   Floor* floor_of(const uint8_t tag[TAG_LEN]) {
@@ -305,7 +341,7 @@ class Relay {
     Chan& c = *free_slot;
     c.used = true;
     memcpy(c.tag, tag, TAG_LEN);
-    c.floor.init(Role::Relay, tag, &counters_, c.recs, lim_.spurts, talk_limit_s_);
+    c.floor.init(Role::Relay, tag, &counters_, c.recs, lim_.spurts, talk_limit_s_, s_.floor);
     return &c;
   }
 
@@ -605,7 +641,7 @@ class Relay {
         send_grant(ch, rec, out);
         pair_to_clients(ch, rec, out);
         pair_to_peers(ch, rec, -1, out);
-        rec.hb_next = now + TALKING_EVERY_MS;
+        rec.hb_next = now + s_.talking_every_ms;
         break;
       case Act::Regrant:
         grant_fields(ch, rec, false);
@@ -616,7 +652,7 @@ class Relay {
         send_busy(ch, rec.tag, rec.spurt, a.other, BusyReason::Busy, size_t(rec.src), out);
         break;
       case Act::Live:
-        rec.hb_next = now + TALKING_EVERY_MS;
+        rec.hb_next = now + s_.talking_every_ms;
         rec.announce = true;
         break;
       case Act::Yield:
@@ -648,7 +684,7 @@ class Relay {
       case Type::Claim:
         // A client's held back past its talker's last send: a fresher copy follows, or nobody
         // is left to talk (choice 30). A peer's is not: a peer sends again only on its heartbeat.
-        if (from_peer || now - rx <= CLAIM_MAX_AGE_MS) on_claim(now, kind, idx, data, len, verified, out);
+        if (from_peer || now - rx <= s_.claim_max_age_ms) on_claim(now, kind, idx, data, len, verified, out);
         break;
       case Type::Frame:
         on_frame(now, kind, idx, data, len, rx, out);
@@ -884,7 +920,7 @@ class Relay {
     if (named && (named->local != (kind == 'c') || (named->local && int32_t(idx) != named->src))) return;
     // Stale evidence never makes a spurt live: a backlog is not a talker.
     if (named && (named->state == SpurtState::Pending || named->state == SpurtState::Known) &&
-        now - rx > FRAME_MAX_AGE_MS)
+        now - rx > s_.frame_max_age_ms)
       return;
     uint8_t key[DEDUP_KEY_LEN];
     memcpy(key, m.channel_tag, TAG_LEN);
@@ -920,7 +956,7 @@ class Relay {
     // A late frame is held back somewhere (a stalled pass, a socket buffer): a
     // backlog, not voice. It still counts as heard, as a stale one does; it is only
     // not forwarded. The floor judged it on the spurt's schedule.
-    if (!forward || rec->last_late || now - rx > FRAME_MAX_AGE_MS) return;
+    if (!forward || rec->last_late || now - rx > s_.frame_max_age_ms) return;
     to_clients(*ch, data, len, true, kind == 'c' ? int64_t(idx) : -1, rec, out);
     for (size_t j = 0; j < lim_.peers; j++) {
       if (!peer_on(j, ch->tag, true)) continue;
@@ -953,7 +989,7 @@ class Relay {
     if (decode(data, len, &m) != Error::Ok) return;
     Chan* ch = chan(m.channel_tag, false);
     // A stale TALKING (queued through a pass) says nothing about now; the next heartbeat will.
-    if (!ch || now - rx > FRAME_MAX_AGE_MS) return;
+    if (!ch || now - rx > s_.frame_max_age_ms) return;
     Apply ap(this, ch, now, &out);
     SpurtRec* rec = ch->floor.talking(now, m.holder.talker_tag, m.holder.spurt, uint8_t(m.profile), m.talk_limit_s, ap);
     announce(*ch, out);
@@ -976,6 +1012,7 @@ class Relay {
   }
 
   RelayLimits lim_;
+  RelaySettings s_;
   uint8_t hash_[HASH_LEN] = {0};
   uint8_t talk_limit_s_ = TALK_LIMIT_S;
   int64_t stall_ms_ = 0;

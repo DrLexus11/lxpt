@@ -15,6 +15,46 @@ enum class FloorRole { RELAY, PHONE }
 
 enum class SpurtState(val rank: Int) { LIVE(0), LOST(1), YIELDED(2), PENDING(3), KNOWN(4), ENDED(5) }
 
+/**
+ * Settings refused when built (`spec/floor-v1.md` section 3.1). [code] is `range` (a
+ * value out of its range) or `coupling` (two values that must agree do not); the
+ * message is one line, naming the values.
+ */
+class SettingsException(val code: String, message: String) : IllegalArgumentException(message)
+
+/**
+ * The floor's timers and bounds that a host may set (v1.6, choice 33), each defaulting
+ * to the constant in [Floor], so a floor built without settings behaves exactly as
+ * before. A channel-wide profile: every node of a channel should run the same set,
+ * because the claim retry runs on phones and the remote hold on relays (section 3.1).
+ * Checked when built: an invalid set throws [SettingsException], in one line.
+ */
+data class FloorSettings(
+    val settleCapMs: Long = Floor.SETTLE_CAP_MS,
+    val remoteHoldMs: Long = Floor.REMOTE_HOLD_MS,
+    val claimRetryMs: Long = Floor.CLAIM_RETRY_MS,
+    val claimSends: Int = Floor.CLAIM_SENDS,
+    val lateMs: Long = Floor.LATE_MS,
+) {
+    init {
+        fun need(ok: Boolean, code: String, message: String) {
+            if (!ok) throw SettingsException(code, message)
+        }
+        for ((name, v, lo) in listOf(Triple("settle_cap_ms", settleCapMs, 0L), Triple("remote_hold_ms", remoteHoldMs, 1L),
+            Triple("claim_retry_ms", claimRetryMs, 1L), Triple("claim_sends", claimSends.toLong(), 1L),
+            Triple("late_ms", lateMs, 1L))) {
+            val hi = if (name == "claim_sends") 255L else 60000L
+            need(v in lo..hi, "range", "lxpt floor settings: $name is $v, must be $lo..$hi")
+        }
+        need(remoteHoldMs >= claimRetryMs, "coupling",
+            "lxpt floor settings: remote_hold_ms $remoteHoldMs is shorter than claim_retry_ms $claimRetryMs; a remote " +
+                "claim must be held at least one claim retry (floor-v1.md 3.1)")
+        need(remoteHoldMs > settleCapMs, "coupling",
+            "lxpt floor settings: remote_hold_ms $remoteHoldMs is not longer than settle_cap_ms $settleCapMs; a remote " +
+                "claim must be held past its relay's settle window (floor-v1.md 3.1)")
+    }
+}
+
 /** What the core needs from a verified CLAIM. */
 class FloorClaim(
     val who: ByteArray, val tag: ByteArray, val spurt: Long, val nonce: ByteArray, val tier: Int = 4,
@@ -127,7 +167,7 @@ class Counters(val capacity: Int = 64) {
 
 class Floor(
     val role: FloorRole, channelTag: ByteArray, val counters: Counters, val capacity: Int = 4,
-    val talkLimitS: Int = TALK_LIMIT_S,
+    val talkLimitS: Int = TALK_LIMIT_S, val settings: FloorSettings = FloorSettings(),
 ) {
     companion object {
         const val SETTLE_CAP_MS = 300L
@@ -190,23 +230,23 @@ class Floor(
         }
 
         /**
-         * Whether frame [seq] of [rec], received at [rx], is more than LATE_MS behind the spurt's schedule
-         * (v1.2). False with no schedule yet (profile unknown, or no frame timed).
+         * Whether frame [seq] of [rec], received at [rx], is more than [lateMs] (LATE_MS unless set) behind
+         * the spurt's schedule (v1.2). False with no schedule yet (profile unknown, or no frame timed).
          */
-        fun behind(rec: SpurtRec, seq: Int, rx: Long): Boolean {
+        fun behind(rec: SpurtRec, seq: Int, rx: Long, lateMs: Long = LATE_MS): Boolean {
             val fm = frameMs(rec.profile)
             if (fm == 0L || !rec.timed) return false
-            return rx - seq.toLong() * fm - rec.bestOffset > LATE_MS
+            return rx - seq.toLong() * fm - rec.bestOffset > lateMs
         }
 
         /**
-         * A live spurt's frame [seq], received at [rx]: whether it is late (more than LATE_MS behind the
-         * schedule), keeping the schedule (v1.2). The first timed frame sets the best offset, an earlier one
+         * A live spurt's frame [seq], received at [rx]: whether it is late (more than [lateMs], LATE_MS unless
+         * set, behind the schedule), keeping the schedule (v1.2). The first timed frame sets the best offset, an earlier one
          * lowers it; a late frame arriving at least half a frame time after the previous one adds to a run,
          * any other frame ends it, and REANCHOR_AFTER of them re-anchor the schedule on this frame, which is
          * then not late. Without a profile there is nothing to judge by.
          */
-        fun keepSchedule(rec: SpurtRec, seq: Int, rx: Long): Boolean {
+        fun keepSchedule(rec: SpurtRec, seq: Int, rx: Long, lateMs: Long = LATE_MS): Boolean {
             val fm = frameMs(rec.profile)
             if (fm == 0L) return false
             val offset = rx - seq.toLong() * fm
@@ -216,7 +256,7 @@ class Floor(
                 rec.lastArrival = rx - fm
             }
             if (offset < rec.bestOffset) rec.bestOffset = offset
-            var isLate = offset - rec.bestOffset > LATE_MS
+            var isLate = offset - rec.bestOffset > lateMs
             rec.lateRun = if (isLate && rx - rec.lastArrival >= fm / 2) rec.lateRun + 1 else 0
             if (rec.lateRun >= REANCHOR_AFTER) {
                 rec.bestOffset = offset
@@ -333,7 +373,7 @@ class Floor(
     }
 
     private fun setSettle(ms: Long) {
-        settleMs = minOf(SETTLE_CAP_MS, maxOf(0L, ms))
+        settleMs = minOf(settings.settleCapMs, maxOf(0L, ms))
     }
 
     // --- events ----------------------------------------------------------------------------
@@ -364,7 +404,7 @@ class Floor(
             }
         } else if (role == FloorRole.RELAY && blocker == null) {
             rec.state = SpurtState.PENDING
-            rec.holdUntil = now + REMOTE_HOLD_MS
+            rec.holdUntil = now + settings.remoteHoldMs
             emit("pending", rec)
         } else {
             rec.state = SpurtState.KNOWN
@@ -430,7 +470,7 @@ class Floor(
             // never does, however soon it arrives.
             val windowed = rec.state == SpurtState.LOST || rec.lostWindow
             val late = if (windowed) rx - rec.lostAt >= RESUME_WINDOW_MS else now - rec.lostAt >= RESUME_MS
-            if (seq <= rec.lastSeq || late || behind(rec, seq, rx)) return Triple(take(), rec, false)
+            if (seq <= rec.lastSeq || late || behind(rec, seq, rx, settings.lateMs)) return Triple(take(), rec, false)
             rec.lastSeq = seq
             val w = holder()
             if (w != null && compareBytes(w.order, rec.order) < 0) {
@@ -452,7 +492,7 @@ class Floor(
         if (rec.state != SpurtState.LIVE) return Triple(take(), rec, false)
         rec.lastHeard = maxOf(rec.lastHeard, rx)
         rec.lastSeq = maxOf(rec.lastSeq, seq)
-        rec.lastLate = keepSchedule(rec, seq, rx)
+        rec.lastLate = keepSchedule(rec, seq, rx, settings.lateMs)
         if (rec.quiet) {
             rec.quiet = false
             emit("unquiet", rec)
@@ -511,9 +551,9 @@ class Floor(
                 if (now - r.lostAt >= (if (r.lostWindow) RESUME_WINDOW_MS else RESUME_MS)) end(now, r, "yielded")
             } else if (r.state == SpurtState.PENDING && r.own) {
                 if (now >= r.retryAt) {
-                    if (r.sends < CLAIM_SENDS) {
+                    if (r.sends < settings.claimSends) {
                         r.sends++
-                        r.retryAt = now + CLAIM_RETRY_MS
+                        r.retryAt = now + settings.claimRetryMs
                         emit("retry", r)
                     } else {
                         end(now, r, "gave_up")
@@ -557,7 +597,7 @@ class Floor(
         counters.advance(now, channelTag, c.who, c.spurt)
         rec.state = SpurtState.PENDING
         rec.sends = 1
-        rec.retryAt = now + CLAIM_RETRY_MS
+        rec.retryAt = now + settings.claimRetryMs
         emit("pending", rec)
         return take()
     }

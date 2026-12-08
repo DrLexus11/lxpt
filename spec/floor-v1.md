@@ -101,28 +101,85 @@ whatever may pre-empt also orders first.
 
 ## 3. Constants
 
+Values marked **setting** are defaults a host may change (v1.6, choice 33;
+section 3.1). Everything else is fixed.
+
 | Name | Value | Meaning |
 | --- | --- | --- |
-| `SETTLE_CAP_MS` | 300 | the settle window's cap |
-| `REMOTE_HOLD_MS` | 600 | how long a relay lets a remote claim with no evidence hold back local claims that order after it |
+| `SETTLE_CAP_MS` | 300, **setting** | the settle window's cap |
+| `REMOTE_HOLD_MS` | 600, **setting** | how long a relay lets a remote claim with no evidence hold back local claims that order after it |
 | `QUIET_MS` | 1200 | silence before `quiet` (max(3 frame times, 1.2 s) is 1.2 s for every v1 profile) |
 | `LOST_MIN_MS`, `LOST_MAX_MS` | 5000, 15000 | floor lost is `min(15000, max(5000, stall p99 * 3 // 2))` |
 | `RESUME_WINDOW_MS` | 2000 | a lost spurt can come back only on a frame received within this of its loss; then it is dead (v1.1) |
 | `RESUME_MS` | 20000 | a yielded spurt can come back within this |
 | `TOMBSTONE_MS` | 30000 | an ended record is kept this long |
 | `LIMIT_GRACE_MS` | 1000 | a relay ends a spurt this long past its talk limit |
-| `CLAIM_RETRY_MS`, `CLAIM_SENDS` | 600, 3 | a phone sends its claim up to 3 times, 600 ms apart |
+| `CLAIM_RETRY_MS`, `CLAIM_SENDS` | 600, 3, **settings** | a phone sends its claim up to 3 times, 600 ms apart |
 | `TALK_LIMIT_S` | 30 | the default talk limit |
 | `SUB_LEASE_MS` | 60000 | a SUB's lease |
 | `PEER_EVERY_MS`, `PEER_LOST_MS` | 5000, 15000 | PEER period; a peer silent this long loses its summary |
-| `TALKING_EVERY_MS` | 2000 | the heartbeat (CLAIM + TALKING) period |
+| `TALKING_EVERY_MS` | 2000, **setting** | the heartbeat (CLAIM + TALKING) period |
 | `YIELD_AGAIN_MS` | 1000 | a yielded local talker still sending gets its YIELD again at most once per this |
-| `FRAME_MAX_AGE_MS` | 500 | a frame older than this when processed is not forwarded |
-| `CLAIM_MAX_AGE_MS` | 1200 | a client's CLAIM older than this when processed is refused (choice 30) |
-| `LATE_MS`, `REANCHOR_AFTER` | 800, 5 | a frame this far behind its spurt's schedule is late: a relay does not forward it, and it does not resume a lost spurt; this many late frames in a row at real-time pace re-anchor the schedule, at relays and phones alike (v1.2) |
+| `FRAME_MAX_AGE_MS` | 500, **setting** | a frame older than this when processed is not forwarded |
+| `CLAIM_MAX_AGE_MS` | 1200, **setting** | a client's CLAIM older than this when processed is refused (choice 30) |
+| `LATE_MS`, `REANCHOR_AFTER` | 800 (**setting**), 5 | a frame this far behind its spurt's schedule is late: a relay does not forward it, and it does not resume a lost spurt; this many late frames in a row at real-time pace re-anchor the schedule, at relays and phones alike (v1.2) |
 | frame time | ULBW 400, VLBW 320, LBW 200, MQ and HQ 60 ms | per profile, for the schedule (LXST's frame times) |
 | claims per client leg | 2 per 1000 ms | admission (section 5.3) |
 | `EMERGENCY_EVERY_MS` | 10000 | one new Emergency claim per identity per channel |
+
+### 3.1 Settings (v1.6)
+
+A floor takes **floor settings** and a relay takes **relay settings**, which
+carry the floor settings its channels' floors run with. Every field defaults
+to the constant above, so a core built without settings behaves exactly as
+v1.5 did, and every v1.5 scenario in the fixtures runs on the defaults.
+
+| Settings | Field | Default | Range |
+| --- | --- | --- | --- |
+| floor | `settle_cap_ms` | 300 | 0..60000 |
+| floor | `remote_hold_ms` | 600 | 1..60000 |
+| floor | `claim_retry_ms` | 600 | 1..60000 |
+| floor | `claim_sends` | 3 | 1..255 |
+| floor | `late_ms` | 800 | 1..60000 |
+| relay | `talking_every_ms` | 2000 | 1..60000 |
+| relay | `frame_max_age_ms` | 500 | 1..60000 |
+| relay | `claim_max_age_ms` | 1200 | 1..60000 |
+
+**Two couplings.** The remote hold is the time a relay lets a better remote
+claim with no evidence hold back its own clients' claims (choice 1). Two
+other timers must fit inside it:
+
+- `remote_hold_ms >= claim_retry_ms`. The better claim's evidence can be
+  lost: its first GRANT (section 9, shape 2) or its relay's TALKING. Its
+  phone repairs that with a retry one `claim_retry_ms` after its first send,
+  and its retry is granted again at once. A hold shorter than the retry
+  lets every rival relay grant its own client before that repair can start,
+  so shape 2 becomes the rule on any loss. The defaults sit on the bound
+  (600 and 600), and §9's measurements are for them. A shorter retry allows
+  a shorter hold, never below it.
+- `remote_hold_ms > settle_cap_ms`. The better claim's own relay grants it
+  only when its settle window ends, up to `settle_cap_ms` after it forwarded
+  the CLAIM. A hold no longer than that window ends before the grant's
+  TALKING can arrive even with no loss at all.
+
+A set that breaks a range or a coupling is **refused when it is built**, in
+one line naming the field or the two values (Python `SettingsError`, a
+`ValueError`; Kotlin `SettingsException`, an `IllegalArgumentException`; C++
+`check_settings()` gives the verdict and a static message, and `init()`
+returns false). The verdict is `range` or `coupling`, the same in all three
+(the fixtures' `settings_checks`).
+
+**A channel-wide profile.** The claim retry runs on phones and the remote hold
+and settle cap on relays, so the couplings hold only if every node of a
+channel runs the same floor settings. The cores cannot see another node's
+settings: a deployment that sets them per node keeps the couplings itself.
+`claim_max_age_ms` follows the claim's span (choice 30: `(claim_sends - 1) x
+claim_retry_ms`, 1200 ms at the defaults); a shorter span leaves the default
+bound valid but looser, and is not checked.
+
+**Not settings.** The lost and resume bounds (`LOST_MIN_MS`, `LOST_MAX_MS`,
+`RESUME_WINDOW_MS`, `RESUME_MS`) stay fixed until relays' stalls are bounded
+and measured (section 9).
 
 ## 4. The floor core
 
@@ -538,7 +595,15 @@ capacity, a counters size and a talk limit, then steps (`do`, `at`, inputs,
 `expect`). `expect` is every line the step produced: the actions (4.4), then
 `forward`/`drop` for a frame or `new`/`seen` for a release, then
 `holder <rec>` or `holder -`. A `ticks` step is `count` ticks `every` ms apart
-from `at`.
+from `at`. A `claim` step may carry `settle_ms`, the settle window passed
+with it (0 without).
+
+A scenario in either fixture may carry `settings`: the settings fields it
+sets, every other at its default (section 3.1); one without runs on the
+defaults. Each fixture also holds `settings_checks`: a set of fields over the
+defaults and the verdict building it must give, `ok`, `range` or `coupling`,
+recorded as one cross-check line each (`floor_settings/<name>`,
+`relay_settings/<name>`).
 
 `fixtures/lxpt_relay_v1.json` holds relay scenarios: a relay hash, limits and
 a talk limit, then steps whose `expect` is `admit ok|no` (for an admit) and
@@ -1014,6 +1079,26 @@ rule open or a rule failed the gate, v1 chose:
     - Sending the SUB in the link request's first packet. That shortens the
       window but cannot close it: a phone may key at any moment, and the
       relay's settle window ends the race only for claims it holds.
+
+33. **Timers and bounds are settings** (v1.6). A deployment's requirements
+    may ask for a faster floor than v1's timers give: a claim retried at the
+    carrier's slot period rather than every 600 ms, a shorter settle cap, a
+    tighter lateness bound per carrier. The cores now take them as settings
+    (section 3.1), with today's values as the defaults: `SETTLE_CAP_MS`,
+    `REMOTE_HOLD_MS`, `CLAIM_RETRY_MS`, `CLAIM_SENDS` and `LATE_MS` for the
+    floor; `TALKING_EVERY_MS`, `FRAME_MAX_AGE_MS` and `CLAIM_MAX_AGE_MS` for
+    the relay. **No default changes**: shorter timers lose more talkers to
+    board stalls (choice 8, section 9), so they shrink only where a
+    deployment has bounded its stalls below them. The lost and resume bounds
+    stay fixed for the same reason. **Checked when built**: the remote hold
+    is coupled to the claim retry and to the settle cap (section 3.1), and a
+    set that breaks either, or a range, is refused in one line rather than
+    left to fail in the field. **The simulator** (section 7) takes the floor
+    settings for every node of a run (`python/sim.py --claim-retry-ms
+    --settle-cap-ms --remote-hold-ms`), and its convergence bounds follow the
+    run's settle cap and heartbeat. **Cost:** none at the defaults; in C++,
+    each floor keeps a copy of its settings (40 B), about 1.3 KB in
+    `Relay<>`.
 
 ## 9. Not in v1
 

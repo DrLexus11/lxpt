@@ -34,7 +34,30 @@ class RelayLimits(
     val talkers: Int = 64,
 )
 
-class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val talkLimitS: Int = Floor.TALK_LIMIT_S) {
+/**
+ * The relay's timers and bounds that a host may set (v1.6, choice 33), each defaulting
+ * to the constant in [Relay], and the floor settings its channels' floors run with.
+ * Checked when built: an invalid set throws [SettingsException], in one line
+ * (`spec/floor-v1.md` section 3.1).
+ */
+data class RelaySettings(
+    val floor: FloorSettings = FloorSettings(),
+    val talkingEveryMs: Long = Relay.TALKING_EVERY_MS,
+    val frameMaxAgeMs: Long = Relay.FRAME_MAX_AGE_MS,
+    val claimMaxAgeMs: Long = Relay.CLAIM_MAX_AGE_MS,
+) {
+    init {
+        for ((name, v) in listOf("talking_every_ms" to talkingEveryMs, "frame_max_age_ms" to frameMaxAgeMs,
+            "claim_max_age_ms" to claimMaxAgeMs)) {
+            if (v !in 1L..60000L) throw SettingsException("range", "lxpt relay settings: $name is $v, must be 1..60000")
+        }
+    }
+}
+
+class Relay(
+    relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val talkLimitS: Int = Floor.TALK_LIMIT_S,
+    val settings: RelaySettings = RelaySettings(),
+) {
     companion object {
         const val SUB_LEASE_MS = 60000L
         const val PEER_EVERY_MS = 5000L
@@ -71,8 +94,8 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         val channels = LinkedHashMap<Bk, Pair<Boolean, List<ByteArray>>>()
     }
 
-    private class Chan(val tag: ByteArray, counters: Counters, limits: RelayLimits, talkLimitS: Int) {
-        val floor = Floor(FloorRole.RELAY, tag, counters, limits.spurts, talkLimitS)
+    private class Chan(val tag: ByteArray, counters: Counters, limits: RelayLimits, talkLimitS: Int, settings: FloorSettings) {
+        val floor = Floor(FloorRole.RELAY, tag, counters, limits.spurts, talkLimitS, settings)
     }
 
     private class LegOn(val index: Int, val leg: Leg, val entry: SubEntry)
@@ -110,7 +133,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         val k = Bk(tag)
         val ch = channels[k]
         if (ch == null && create && channels.size < limits.channels) {
-            val c = Chan(tag.copyOf(), counters, limits, talkLimitS)
+            val c = Chan(tag.copyOf(), counters, limits, talkLimitS, settings.floor)
             channels[k] = c
             return c
         }
@@ -278,7 +301,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
                     sendGrant(ch, rec)
                     pairToClients(ch, rec)
                     pairToPeers(ch, rec, -1)
-                    rec.hbNext = now + TALKING_EVERY_MS
+                    rec.hbNext = now + settings.talkingEveryMs
                 }
                 "regrant" -> {
                     grantFields(ch, rec, false)
@@ -290,7 +313,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
                     send('c', rec.src, busy(ch, rec.tag, rec.spurt, h, BusyReason.BUSY))
                 }
                 "live" -> {
-                    rec.hbNext = now + TALKING_EVERY_MS
+                    rec.hbNext = now + settings.talkingEveryMs
                     rec.announce = true
                 }
                 "yield" -> if (rec.local) {
@@ -327,8 +350,8 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
      * Returns (whether the host should verify it and pass it on, actions).
      */
     fun admitClaim(now: Long, leg: Int, data: ByteArray, rx: Long = now): Pair<Boolean, List<RelayAction>> {
-        // A copy received more than CLAIM_MAX_AGE_MS ago: refused, and not counted (choice 30).
-        if (now - rx > CLAIM_MAX_AGE_MS) return Pair(false, take())
+        // A copy received more than claimMaxAgeMs ago: refused, and not counted (choice 30).
+        if (now - rx > settings.claimMaxAgeMs) return Pair(false, take())
         val ok = admit(now, leg, data)
         return Pair(ok, take())
     }
@@ -402,7 +425,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         when (m) {
             is Sub -> if (!fromPeer) onSub(now, idx, m)
             is Peer -> if (fromPeer) onPeer(now, idx, m)
-            is Claim -> if (fromPeer || now - rx <= CLAIM_MAX_AGE_MS) onClaim(now, kind, idx, m, data, verified) // a client's held back: stale (choice 30)
+            is Claim -> if (fromPeer || now - rx <= settings.claimMaxAgeMs) onClaim(now, kind, idx, m, data, verified) // a client's held back: stale (choice 30)
             is Frame -> onFrame(now, kind, idx, m, data, rx)
             is Release -> onRelease(now, kind, idx, m, data)
             is Talking -> if (fromPeer) onTalking(now, m, rx)
@@ -520,7 +543,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         if (named != null && (named.local != (kind == 'c') || (named.local && idx != named.src))) return
         // Stale evidence never makes a spurt live: a backlog is not a talker.
         if (named != null && (named.state == SpurtState.PENDING || named.state == SpurtState.KNOWN) &&
-            now - rx > FRAME_MAX_AGE_MS
+            now - rx > settings.frameMaxAgeMs
         ) return
         val key = m.channelTag + m.talkerTag + Channel.be32(m.spurt) +
             byteArrayOf((m.seq ushr 8).toByte(), m.seq.toByte()) + m.mac.copyOf(4)
@@ -550,7 +573,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
         // A late frame is held back somewhere (a stalled pass, a socket buffer): a
         // backlog, not voice. It still counts as heard, as a stale one does; it is
         // only not forwarded. The floor judged it on the spurt's schedule.
-        if (!forward || rec == null || rec.lastLate || now - rx > FRAME_MAX_AGE_MS) return
+        if (!forward || rec == null || rec.lastLate || now - rx > settings.frameMaxAgeMs) return
         toClients(ch, data, true, if (kind == 'c') idx else -1, rec)
         for (j in peersOn(ch.tag, true)) {
             if ((kind == 'p' && j == idx) || (!rec.local && j == rec.src)) continue
@@ -576,7 +599,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
     private fun onTalking(now: Long, m: Talking, rx: Long) {
         val ch = channels[Bk(m.channelTag)] ?: return
         // A stale TALKING (queued through a pass) says nothing about now; the next heartbeat will.
-        if (now - rx > FRAME_MAX_AGE_MS) return
+        if (now - rx > settings.frameMaxAgeMs) return
         val h = m.holder ?: return
         val (actions, rec) = ch.floor.talking(now, h.talkerTag, h.spurt, m.profile.code, m.talkLimitS)
         apply(now, ch, actions)
@@ -615,7 +638,7 @@ class Relay(relayHash: ByteArray, val limits: RelayLimits = RelayLimits(), val t
             apply(now, ch, ch.floor.tick(now, settle(ch.tag)))
             for (rec in ch.floor.lives()) {
                 if (now < rec.hbNext) continue
-                rec.hbNext = now + TALKING_EVERY_MS
+                rec.hbNext = now + settings.talkingEveryMs
                 pairToClients(ch, rec)
                 pairToPeers(ch, rec, if (rec.local) -1 else rec.src)
             }

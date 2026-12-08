@@ -12,7 +12,9 @@ or the error a refused input gave). This checks that
 
 The floor and relay fixtures beside the wire fixture are read too: each of
 their scenarios is one "floor/<name>" or "relay/<name>" line, the SHA-256 of
-every line that implementation's core produced for it.
+every line that implementation's core produced for it, and each of their
+settings checks is one "floor_settings/<name>" or "relay_settings/<name>"
+line, the verdict: "ok", "range" or "coupling".
 """
 
 import json
@@ -66,6 +68,7 @@ def main(argv):
     for kind in ("floor", "relay"):
         cores = json.loads((here / ("lxpt_%s_v1.json" % kind)).read_text())
         want |= {"%s/%s" % (kind, s["name"]) for s in cores["scenarios"]}
+        want |= {"%s_settings/%s" % (kind, v["name"]) for v in cores.get("settings_checks", [])}
     results = {path: load(path) for path in argv[2:]}
     ok = True
     for path, got in results.items():

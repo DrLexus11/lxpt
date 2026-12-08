@@ -40,10 +40,42 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
         e["tier"].int(), e["emergency"].bool(), e["verified"].bool(), e["local"].bool(), e["src"].int(),
         e["stall_ms"].long())
 
+    /** A scenario's settings: the fields its "settings" object sets, the rest at their defaults. */
+    private fun floorSettingsOf(d: Any?): FloorSettings {
+        val x = FloorSettings()
+        fun l(k: String, dflt: Long) = if (d.has(k)) d[k].long() else dflt
+        return FloorSettings(l("settle_cap_ms", x.settleCapMs), l("remote_hold_ms", x.remoteHoldMs),
+            l("claim_retry_ms", x.claimRetryMs), l("claim_sends", x.claimSends.toLong()).toInt(), l("late_ms", x.lateMs))
+    }
+
+    private fun relaySettingsOf(d: Any?): RelaySettings {
+        val x = RelaySettings()
+        fun l(k: String, dflt: Long) = if (d.has(k)) d[k].long() else dflt
+        return RelaySettings(floorSettingsOf(d), l("talking_every_ms", x.talkingEveryMs),
+            l("frame_max_age_ms", x.frameMaxAgeMs), l("claim_max_age_ms", x.claimMaxAgeMs))
+    }
+
+    private fun settingsChecks(fixture: Any?, kind: String) {
+        for (v in fixture["settings_checks"].arr()) {
+            val name = v["name"].str()
+            val got = try {
+                if (kind == "floor") floorSettingsOf(v["settings"]) else relaySettingsOf(v["settings"])
+                "ok"
+            } catch (x: SettingsException) {
+                checks++
+                if (x.message.orEmpty().contains('\n')) failures.add("${kind}_settings/$name: message not one line")
+                x.code
+            }
+            checks++
+            if (got != v["error"].str()) failures.add("${kind}_settings/$name: got $got")
+            lines.add("${kind}_settings/$name $got")
+        }
+    }
+
     private fun floorStep(f: Floor, at: Long, e: Any?): List<String> {
         val extra = ArrayList<String>()
         val acts: List<FloorAction> = when (val d = e["do"].str()) {
-            "claim" -> f.claim(at, claimOf(e))
+            "claim" -> f.claim(at, claimOf(e), if (e.has("settle_ms")) e["settle_ms"].long() else 0L)
             "key" -> f.key(at, claimOf(e))
             "talking" -> f.talking(at, e["tag"].hex(), e["spurt"].long(), e["profile"].int(), e["limit_s"].int()).first
             "frame" -> {
@@ -113,7 +145,7 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
             val name = s["name"].str()
             val role = if (s["role"].str() == "phone") FloorRole.PHONE else FloorRole.RELAY
             val f = Floor(role, s["channel_tag"].hex(), Counters(s["talkers"].int()), s["capacity"].int(),
-                s["talk_limit_s"].int())
+                s["talk_limit_s"].int(), if (s.has("settings")) floorSettingsOf(s["settings"]) else FloorSettings())
             val all = ArrayList<String>()
             s["steps"].arr().forEachIndexed { k, e ->
                 val got = floorStep(f, e["at"].long(), e)
@@ -126,7 +158,8 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
             val name = s["name"].str()
             val l = s["limits"]
             val r = Relay(s["relay_hash"].hex(), RelayLimits(l["channels"].int(), l["legs"].int(), l["peers"].int(),
-                l["spurts"].int(), l["dedup"].int(), l["talkers"].int()), s["talk_limit_s"].int())
+                l["spurts"].int(), l["dedup"].int(), l["talkers"].int()), s["talk_limit_s"].int(),
+                if (s.has("settings")) relaySettingsOf(s["settings"]) else RelaySettings())
             val all = ArrayList<String>()
             s["steps"].arr().forEachIndexed { k, e ->
                 val got = relayStep(r, e["at"].long(), e)
@@ -135,6 +168,8 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
             }
             lines.add("relay/$name ${digest(all)}")
         }
+        settingsChecks(floor, "floor")
+        settingsChecks(relay, "relay")
         return this
     }
 }

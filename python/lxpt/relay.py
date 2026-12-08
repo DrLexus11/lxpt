@@ -23,9 +23,9 @@ import hashlib
 
 from . import wire
 from .floor import (KNOWN, LATE_MS, LIVE, NEVER, PENDING, REANCHOR_AFTER, YIELDED, Claim, Counters, Floor,  # noqa: F401
-                    can_preempt, fmt_action)
+                    FloorSettings, SettingsError, _need, can_preempt, fmt_action)
 
-__all__ = ["Relay", "Limits"]
+__all__ = ["Relay", "Limits", "RelaySettings"]
 
 SUB_LEASE_MS = 60000
 PEER_EVERY_MS = 5000
@@ -42,6 +42,38 @@ EMERGENCY_EVERY_MS = 10000
 YIELD_AGAIN_MS = 1000
 NARROW = ("ble", "gfsk")
 CODEC2 = ("ulbw", "vlbw", "lbw")
+
+
+class RelaySettings:
+    """The relay's timers and bounds that a host may set (v1.6, choice 33), each
+    defaulting to the constant above, and the floor settings its channels'
+    floors run with. Checked when built: an invalid set raises SettingsError,
+    in one line (spec/floor-v1.md section 3.1)."""
+
+    __slots__ = ("floor", "talking_every_ms", "frame_max_age_ms", "claim_max_age_ms")
+
+    def __init__(self, floor=None, talking_every_ms=TALKING_EVERY_MS, frame_max_age_ms=FRAME_MAX_AGE_MS,
+                 claim_max_age_ms=CLAIM_MAX_AGE_MS):
+        self.floor = floor if floor is not None else FloorSettings()
+        self.talking_every_ms = talking_every_ms
+        self.frame_max_age_ms = frame_max_age_ms
+        self.claim_max_age_ms = claim_max_age_ms
+        self.check()
+
+    def check(self):
+        """Raises SettingsError unless the set is valid (section 3.1)."""
+        _need(isinstance(self.floor, FloorSettings), "range", "lxpt relay settings: floor must be a FloorSettings")
+        self.floor.check()
+        for name, lo, hi in (("talking_every_ms", 1, 60000), ("frame_max_age_ms", 1, 60000),
+                             ("claim_max_age_ms", 1, 60000)):
+            v = getattr(self, name)
+            _need(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi, "range",
+                  "lxpt relay settings: %s is %r, must be %d..%d" % (name, v, lo, hi))
+
+    def as_dict(self):
+        d = {k: getattr(self, k) for k in self.__slots__ if k != "floor"}
+        d.update(self.floor.as_dict())
+        return d
 
 
 class Limits:
@@ -85,13 +117,16 @@ class _Peer:
 class _Channel:
     __slots__ = ("tag", "floor")
 
-    def __init__(self, tag, counters, limits, talk_limit_s):
+    def __init__(self, tag, counters, limits, talk_limit_s, settings):
         self.tag = tag
-        self.floor = Floor("relay", tag, counters, limits.spurts, talk_limit_s)
+        self.floor = Floor("relay", tag, counters, limits.spurts, talk_limit_s, settings)
 
 
 class Relay:
-    def __init__(self, relay_hash, limits=None, talk_limit_s=30):
+    def __init__(self, relay_hash, limits=None, talk_limit_s=30, settings=None):
+        if settings is not None and not isinstance(settings, RelaySettings):
+            raise TypeError("settings must be a RelaySettings")
+        self.s = settings if settings is not None else RelaySettings()
         self.relay_hash = bytes(relay_hash)
         self.limits = limits or Limits()
         self.talk_limit_s = talk_limit_s
@@ -127,7 +162,7 @@ class Relay:
     def _channel(self, tag, create):
         ch = self.channels.get(tag)
         if ch is None and create and len(self.channels) < self.limits.channels:
-            ch = _Channel(tag, self.counters, self.limits, self.talk_limit_s)
+            ch = _Channel(tag, self.counters, self.limits, self.talk_limit_s, self.s.floor)
             self.channels[tag] = ch
         return ch
 
@@ -296,7 +331,7 @@ class Relay:
                 self._send_grant(ch, rec)
                 self._pair_to_clients(ch, rec)
                 self._pair_to_peers(ch, rec, -1)
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
             elif kind == "regrant":
                 self._grant_fields(ch, rec, False)
                 self._send_grant(ch, rec)
@@ -304,7 +339,7 @@ class Relay:
                 self._send("c", rec.src, other.blob)
                 self._send("c", rec.src, self._busy(ch, rec, other))
             elif kind == "live":
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
                 rec.announce = True
             elif kind == "yield" and rec.local:
                 rec.nudge_at = now
@@ -331,12 +366,12 @@ class Relay:
 
     def admit_claim(self, now, leg, data, rx=None):
         """The cheap check on a client's CLAIM, before its signature is verified:
-        refuse a copy received more than CLAIM_MAX_AGE_MS before ``now`` (``rx``,
+        refuse a copy received more than claim_max_age_ms (CLAIM_MAX_AGE_MS unless set) before ``now`` (``rx``,
         when it was received; v1.4, choice 30) silently and without counting it,
         refuse a stale spurt silently, let a retry through, and admit at most
         two new claims per channel per second (else BUSY rate_limited).
         Returns (whether the host should verify it and pass it on, actions)."""
-        if rx is not None and now - rx > CLAIM_MAX_AGE_MS:
+        if rx is not None and now - rx > self.s.claim_max_age_ms:
             return False, self._take()
         return self._admit(now, leg, data), self._take()
 
@@ -421,7 +456,7 @@ class Relay:
             # socket backlog) is dropped: a fresher copy is behind it if the phone is
             # still claiming, and if not, granting it would hold the floor for nobody
             # (choice 30). A peer's is not: a peer sends again only on its heartbeat.
-            if from_peer or now - rx <= CLAIM_MAX_AGE_MS:
+            if from_peer or now - rx <= self.s.claim_max_age_ms:
                 self._on_claim(now, kind, idx, m, data, verified)
         elif t == "frame":
             self._on_frame(now, kind, idx, m, data, rx)
@@ -539,7 +574,7 @@ class Relay:
         named = ch.floor.find_tag(m["talker_tag"], m["spurt"])
         if named is not None and (named.local != (kind == "c") or (named.local and idx != named.src)):
             return
-        if named is not None and named.state in (PENDING, KNOWN) and now - rx > FRAME_MAX_AGE_MS:
+        if named is not None and named.state in (PENDING, KNOWN) and now - rx > self.s.frame_max_age_ms:
             return  # stale evidence never makes a spurt live: a backlog is not a talker
         key = m["channel_tag"] + m["talker_tag"] + m["spurt"].to_bytes(4, "big") + m["seq"].to_bytes(2, "big") + \
             m["mac"][:4]
@@ -573,7 +608,7 @@ class Relay:
         # A late frame is held back somewhere (a stalled pass, a socket buffer): a
         # backlog, not voice. It still counts as heard, as a stale one does; it is
         # only not forwarded. The floor judged it on the spurt's schedule.
-        if not forward or rec.last_late or now - rx > FRAME_MAX_AGE_MS:
+        if not forward or rec.last_late or now - rx > self.s.frame_max_age_ms:
             return
         self._to_clients(ch, data, True, idx if kind == "c" else -1, rec)
         for j, _ in self._peers_on(ch.tag, True):
@@ -604,7 +639,7 @@ class Relay:
 
     def _on_talking(self, now, j, m, data, rx):
         ch = self.channels.get(m["channel_tag"])
-        if ch is None or now - rx > FRAME_MAX_AGE_MS:
+        if ch is None or now - rx > self.s.frame_max_age_ms:
             return  # a stale TALKING (queued through a pass) says nothing about now; the next heartbeat will
         h = m["holder"]
         actions, rec = ch.floor.talking(now, h["talker_tag"], h["spurt"], wire.PROFILE_CODES[m["profile"]],
@@ -645,7 +680,7 @@ class Relay:
             for rec in ch.floor.lives():
                 if now < rec.hb_next:
                     continue
-                rec.hb_next = now + TALKING_EVERY_MS
+                rec.hb_next = now + self.s.talking_every_ms
                 self._pair_to_clients(ch, rec)
                 self._pair_to_peers(ch, rec, -1 if rec.local else rec.src)
         for j, p in enumerate(self.peers):
