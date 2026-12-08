@@ -36,6 +36,7 @@ static const int64_t TALKING_EVERY_MS = 2000;
 static const int64_t YIELD_AGAIN_MS = 1000;
 static const int64_t FRAME_MAX_AGE_MS = 500;
 static const int64_t CLAIM_MAX_AGE_MS = 1200;  // a CLAIM older than this when processed is dropped (choice 30)
+static const int64_t SUB_REFRESH_MIN_MS = 250;  // a leg's unchanged SUB re-sends live spurts at most this often (choice 32)
 // Lateness by media time (floor-v1.md section 5): a live spurt's frame more than
 // LATE_MS behind its schedule is a backlog and is never forwarded. The floor keeps
 // the schedule (floor.hpp's keep_schedule(), with the re-anchor) for relays and
@@ -61,11 +62,13 @@ struct RelaySettings {
   int64_t talking_every_ms;
   int64_t frame_max_age_ms;
   int64_t claim_max_age_ms;
+  int64_t sub_refresh_min_ms;
   RelaySettings()
       : floor(),
         talking_every_ms(TALKING_EVERY_MS),
         frame_max_age_ms(FRAME_MAX_AGE_MS),
-        claim_max_age_ms(CLAIM_MAX_AGE_MS) {}
+        claim_max_age_ms(CLAIM_MAX_AGE_MS),
+        sub_refresh_min_ms(SUB_REFRESH_MIN_MS) {}
 };
 
 // Whether a set of relay settings is valid, its floor settings included.
@@ -80,6 +83,8 @@ inline SettingsVerdict check_settings(const RelaySettings& s) {
     return verdict(Verdict::Range, "lxpt relay settings: frame_max_age_ms must be 1..60000");
   if (s.claim_max_age_ms < 1 || s.claim_max_age_ms > 60000)
     return verdict(Verdict::Range, "lxpt relay settings: claim_max_age_ms must be 1..60000");
+  if (s.sub_refresh_min_ms < 0 || s.sub_refresh_min_ms > 60000)
+    return verdict(Verdict::Range, "lxpt relay settings: sub_refresh_min_ms must be 0..60000");
   return verdict(Verdict::Ok, nullptr);
 }
 
@@ -111,7 +116,9 @@ class Relay {
       legs_[i].used = false;
       granted_[i].used = false;
       admitted_[i][0] = admitted_[i][1] = NEVER;
+      paired_at_[i] = NEVER;
     }
+    sub_refreshes_ = sub_refreshes_limited_ = 0;
     for (size_t i = 0; i < MaxPeers; i++) reset_peer(peers_[i]);
     dedup_n_ = 0;
     dedup_at_ = 0;
@@ -173,6 +180,7 @@ class Relay {
     if (leg >= lim_.legs) return;
     legs_[leg].used = false;
     granted_[leg].used = false;
+    paired_at_[leg] = NEVER;
     admitted_[leg][0] = admitted_[leg][1] = NEVER;
   }
 
@@ -199,6 +207,7 @@ class Relay {
       if (legs_[i].used && now >= legs_[i].lease_until) {
         legs_[i].used = false;
         granted_[i].used = false;
+        paired_at_[i] = NEVER;
       }
     for (size_t j = 0; j < lim_.peers; j++) {
       PeerSlot& p = peers_[j];
@@ -238,6 +247,11 @@ class Relay {
   }
 
   const RelaySettings& settings() const { return s_; }
+
+  // Counters a host reads (C11): unchanged SUBs answered with a refresh, and
+  // those the refresh's rate limit left unanswered (v1.6, choice 32).
+  uint32_t sub_refreshes() const { return sub_refreshes_; }
+  uint32_t sub_refreshes_limited() const { return sub_refreshes_limited_; }
 
   // For tests and hosts: the floor of a channel, or null.
   Floor* floor_of(const uint8_t tag[TAG_LEN]) {
@@ -716,7 +730,11 @@ class Relay {
     uint8_t before[TAG_LEN * SUB_MAX_ENTRIES];
     uint8_t voice_before[TAG_LEN * SUB_MAX_ENTRIES];
     size_t nb = 0, nvb = 0;
-    if (legs_[i].used)
+    const bool had = legs_[i].used;
+    SubEntry old[SUB_MAX_ENTRIES];
+    const size_t nold = had ? legs_[i].n : 0;
+    for (size_t k = 0; k < nold; k++) old[k] = legs_[i].e[k];
+    if (had)
       for (size_t k = 0; k < legs_[i].n; k++) {
         memcpy(before + TAG_LEN * nb++, legs_[i].e[k].channel_tag, TAG_LEN);
         if (legs_[i].e[k].mode == SubMode::Voice) memcpy(voice_before + TAG_LEN * nvb++, legs_[i].e[k].channel_tag, TAG_LEN);
@@ -733,6 +751,11 @@ class Relay {
       if (dup || !chan(in[k].channel_tag, true)) continue;
       leg.e[leg.n++] = in[k];
     }
+    if (had && same_entries(old, nold, leg.e, leg.n)) {
+      refresh(now, i, out);  // an unchanged list: nothing is new on it (choice 32)
+      return;
+    }
+    bool paired = false;
     // Late joiner: every channel newly listed, in tag order.
     uint8_t fresh[TAG_LEN * SUB_MAX_ENTRIES];
     size_t nf = 0;
@@ -747,8 +770,10 @@ class Relay {
         if (ls[r]->profile == 0 || (ls[r]->local && ls[r]->src == int32_t(i))) continue;
         out.send('c', i, ls[r]->blob, ls[r]->blob_len);
         send_talking(*ch, *ls[r], 'c', i, out);
+        paired = true;
       }
     }
+    if (paired) paired_at_[i] = now;
     // Late listener (v1.5, choice 31): a voice leg new on the channel, in tag order.
     uint8_t voice_new[TAG_LEN * SUB_MAX_ENTRIES];
     size_t nv = 0;
@@ -759,6 +784,58 @@ class Relay {
     for (size_t k = 0; k < nv; k++) {
       const SubEntry* e = leg_entry(i, voice_new + TAG_LEN * k, true);
       regrant_for(*chan(voice_new + TAG_LEN * k, false), e->member_tag, 1, int32_t(i), out);
+    }
+  }
+
+  // Whether two deduplicated SUB lists hold the same (channel, member tag, mode)
+  // entries, in any order; the carrier is not compared (choice 32).
+  static bool same_entries(const SubEntry* a, size_t na, const SubEntry* b, size_t nb) {
+    if (na != nb) return false;
+    for (size_t k = 0; k < nb; k++) {
+      bool found = false;
+      for (size_t x = 0; x < na && !found; x++)
+        found = memcmp(a[x].channel_tag, b[k].channel_tag, TAG_LEN) == 0 &&
+                memcmp(a[x].member_tag, b[k].member_tag, TAG_LEN) == 0 && a[x].mode == b[k].mode;
+      if (!found) return false;
+    }
+    return true;
+  }
+
+  // A SUB from leg i whose list is unchanged: its listener may have lost a live
+  // spurt's CLAIM or TALKING and cannot play it (v1.6, choice 32). The CLAIM then
+  // a TALKING of each live spurt with a known profile on every channel the leg
+  // lists as voice, in tag order, but its own; as a late joiner gets them. At most
+  // once per sub_refresh_min_ms per leg; with nothing live, or over the limit, the
+  // SUB only renewed the lease.
+  void refresh(int64_t now, size_t i, RelaySink& out) {
+    const Leg& leg = legs_[i];
+    uint8_t voice[TAG_LEN * SUB_MAX_ENTRIES];
+    size_t nv = 0;
+    for (size_t k = 0; k < leg.n; k++)
+      if (leg.e[k].mode == SubMode::Voice) memcpy(voice + TAG_LEN * nv++, leg.e[k].channel_tag, TAG_LEN);
+    nv = sort_unique(voice, nv);
+    for (int pass = 0; pass < 2; pass++) {
+      size_t pairs = 0;
+      for (size_t k = 0; k < nv; k++) {
+        Chan* ch = chan(voice + TAG_LEN * k, false);
+        SpurtRec* ls[FLOOR_MAX_SPURTS];
+        const size_t nl = ch->floor.sorted(ls, SpurtState::Live);
+        for (size_t r = 0; r < nl; r++) {
+          if (ls[r]->profile == 0 || (ls[r]->local && ls[r]->src == int32_t(i))) continue;
+          pairs++;
+          if (pass == 0) continue;
+          out.send('c', i, ls[r]->blob, ls[r]->blob_len);
+          send_talking(*ch, *ls[r], 'c', i, out);
+        }
+      }
+      if (pass == 1) return;
+      if (pairs == 0) return;
+      if (now - paired_at_[i] < s_.sub_refresh_min_ms) {
+        sub_refreshes_limited_++;
+        return;
+      }
+      paired_at_[i] = now;
+      sub_refreshes_++;
     }
   }
 
@@ -1021,6 +1098,11 @@ class Relay {
   Chan chans_[MaxChannels];
   Leg legs_[MaxLegs];
   int64_t admitted_[MaxLegs][2];  // the two last admitted claims per leg
+  // Per client leg, when a SUB of its last got it the live spurts' CLAIM and
+  // TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32).
+  int64_t paired_at_[MaxLegs];
+  uint32_t sub_refreshes_ = 0;
+  uint32_t sub_refreshes_limited_ = 0;
   PeerSlot peers_[MaxPeers];
   uint8_t dedup_[MaxDedup][DEDUP_KEY_LEN];
   size_t dedup_n_ = 0;

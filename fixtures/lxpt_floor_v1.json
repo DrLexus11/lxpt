@@ -6563,6 +6563,180 @@
     "settle_cap_ms": 100,
     "remote_hold_ms": 200
    }
+  },
+  {
+   "name": "phone_needs_refresh",
+   "note": "a listener's late-entry check (v1.6, choice 32): a frame's spurt needs a refresh with no record, or with a record whose profile is still 0; not once a TALKING gave the profile, not for the phone's own spurt, and not for a spurt that has ended here",
+   "role": "phone",
+   "channel_tag": "1a32085b",
+   "capacity": 4,
+   "talkers": 64,
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "at": 0,
+     "expect": [
+      "refresh yes",
+      "holder -"
+     ]
+    },
+    {
+     "do": "claim",
+     "who": "446466ec28e12046af5772d24ae0807b",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "nonce": "137c6be2988f4c79feefa5311fd833e9",
+     "tier": 4,
+     "emergency": false,
+     "verified": false,
+     "local": false,
+     "src": 0,
+     "stall_ms": 0,
+     "at": 10,
+     "expect": [
+      "known 446466ec28e12046af5772d24ae0807b/3",
+      "holder -"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "at": 20,
+     "expect": [
+      "refresh yes",
+      "holder -"
+     ]
+    },
+    {
+     "do": "frame",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "seq": 0,
+     "at": 30,
+     "expect": [
+      "live 446466ec28e12046af5772d24ae0807b/3",
+      "forward",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "at": 40,
+     "expect": [
+      "refresh yes",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "talking",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "profile": 48,
+     "limit_s": 30,
+     "at": 50,
+     "expect": [
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "at": 60,
+     "expect": [
+      "refresh no",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 4,
+     "at": 70,
+     "expect": [
+      "refresh yes",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "key",
+     "who": "90ca076e2cb3f54709b99a2fd15718c1",
+     "tag": "2049c9ef",
+     "spurt": 1,
+     "nonce": "9cfcd0ebafb949f507ee69ab04cf7017",
+     "tier": 4,
+     "emergency": false,
+     "verified": false,
+     "local": false,
+     "src": 0,
+     "stall_ms": 0,
+     "at": 80,
+     "expect": [
+      "pending 90ca076e2cb3f54709b99a2fd15718c1/1",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "2049c9ef",
+     "spurt": 1,
+     "at": 90,
+     "expect": [
+      "refresh no",
+      "holder 446466ec28e12046af5772d24ae0807b/3"
+     ]
+    },
+    {
+     "do": "release",
+     "who": "446466ec28e12046af5772d24ae0807b",
+     "spurt": 3,
+     "tag": "91c9e3db",
+     "at": 100,
+     "expect": [
+      "ended 446466ec28e12046af5772d24ae0807b/3 released",
+      "new",
+      "holder -"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "91c9e3db",
+     "spurt": 3,
+     "at": 110,
+     "expect": [
+      "refresh no",
+      "holder -"
+     ]
+    },
+    {
+     "do": "release",
+     "who": "473801ec53b60c2da5014d9a11871480",
+     "spurt": 5,
+     "tag": "247490ca",
+     "at": 120,
+     "expect": [
+      "ended 473801ec53b60c2da5014d9a11871480/5 released",
+      "seen",
+      "holder -"
+     ]
+    },
+    {
+     "do": "needs_refresh",
+     "tag": "247490ca",
+     "spurt": 5,
+     "at": 130,
+     "expect": [
+      "refresh no",
+      "holder -"
+     ]
+    }
+   ]
   }
  ],
  "settings_checks": [

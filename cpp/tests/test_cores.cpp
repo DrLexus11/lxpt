@@ -239,6 +239,7 @@ static RelaySettings relay_settings_from(const Value& d) {
   if (d.has("talking_every_ms")) s.talking_every_ms = d["talking_every_ms"].i;
   if (d.has("frame_max_age_ms")) s.frame_max_age_ms = d["frame_max_age_ms"].i;
   if (d.has("claim_max_age_ms")) s.claim_max_age_ms = d["claim_max_age_ms"].i;
+  if (d.has("sub_refresh_min_ms")) s.sub_refresh_min_ms = d["sub_refresh_min_ms"].i;
   return s;
 }
 
@@ -345,6 +346,13 @@ static void run_floor(const Value& f) {
         core([&] { floor.yielded(at, t, sp, w, ws, pre, sink); });
       } else if (d == "end") {
         core([&] { floor.end(at, sink); });
+      } else if (d == "needs_refresh") {
+        uint8_t t[TAG_LEN];
+        fill(e["tag"], t, TAG_LEN);
+        bool yes = false;
+        const uint32_t sp = uint32_t(e["spurt"].i);
+        core([&] { yes = floor.needs_refresh(t, sp); });
+        extra.push_back(yes ? "refresh yes" : "refresh no");
       } else {
         check(false, name + ": unknown step " + d);
       }
@@ -422,6 +430,9 @@ static void run_relay(const Value& f) {
         core([&] { relay->peer_rtt(at, index, rtt, sink); });
       } else if (d == "peer_down") {
         core([&] { relay->peer_down(at, index, sink); });
+      } else if (d == "counts") {
+        head.push_back("counts sub_refreshes=" + std::to_string(relay->sub_refreshes()) +
+                       " sub_refreshes_limited=" + std::to_string(relay->sub_refreshes_limited()));
       } else {
         check(false, name + ": unknown step " + d);
       }

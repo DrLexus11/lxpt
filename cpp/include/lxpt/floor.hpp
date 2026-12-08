@@ -400,6 +400,17 @@ class Floor {
     return nullptr;
   }
 
+  // A listener's late-entry check (v1.6, choice 32): whether a FRAME's clear
+  // header (talker tag, spurt) names a spurt this phone cannot play for want of
+  // its CLAIM or TALKING, which its relay re-sends on an unchanged SUB. True with
+  // no record, or a record whose profile is still 0; false for a spurt that has
+  // ended here and for the phone's own. The host applies the timing (spec 5.7).
+  bool needs_refresh(const uint8_t tag[TAG_LEN], uint32_t spurt) {
+    const SpurtRec* r = find_tag(tag, spurt, true);
+    if (!r) return true;
+    return r->state != SpurtState::Ended && !r->own && r->profile == 0;
+  }
+
   // The record a clear header (talker tag, spurt) names: live first, then lost,
   // yielded, pending, known (then ended, if asked); ties by the claim order.
   SpurtRec* find_tag(const uint8_t tag[TAG_LEN], uint32_t spurt, bool ended = false) {

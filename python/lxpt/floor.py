@@ -344,6 +344,19 @@ class Floor:
             return None
         return min(rs, key=lambda r: (_STATE_RANK[r.state], r.order))
 
+    def needs_refresh(self, tag, spurt):
+        """A listener's late-entry check (v1.6, choice 32): whether a FRAME's clear
+        header (talker tag, spurt) names a spurt this phone cannot play for want
+        of its CLAIM or TALKING, which its relay re-sends on an unchanged SUB.
+        True with no record (no verified CLAIM, or not one yet) or a record whose
+        profile is still 0 (no GRANT or TALKING gave it). False for a spurt that
+        has ended here (a re-sent CLAIM or TALKING cannot bring it back) and for
+        the phone's own. The host applies the timing (floor-v1.md section 5.7)."""
+        rec = self.find_tag(tag, spurt, ended=True)
+        if rec is None:
+            return True
+        return rec.state != ENDED and not rec.own and rec.profile == 0
+
     def lives(self):
         return self._sorted(LIVE)
 

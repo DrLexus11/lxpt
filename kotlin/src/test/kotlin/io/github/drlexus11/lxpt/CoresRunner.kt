@@ -52,7 +52,8 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
         val x = RelaySettings()
         fun l(k: String, dflt: Long) = if (d.has(k)) d[k].long() else dflt
         return RelaySettings(floorSettingsOf(d), l("talking_every_ms", x.talkingEveryMs),
-            l("frame_max_age_ms", x.frameMaxAgeMs), l("claim_max_age_ms", x.claimMaxAgeMs))
+            l("frame_max_age_ms", x.frameMaxAgeMs), l("claim_max_age_ms", x.claimMaxAgeMs),
+            l("sub_refresh_min_ms", x.subRefreshMinMs))
     }
 
     private fun settingsChecks(fixture: Any?, kind: String) {
@@ -101,6 +102,10 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
                 f.yielded(at, e["tag"].hex(), e["spurt"].long(), Pair(w[0].hex(), w[1].long()), e["preempted"].bool())
             }
             "end" -> f.end(at)
+            "needs_refresh" -> {
+                extra.add(if (f.needsRefresh(e["tag"].hex(), e["spurt"].long())) "refresh yes" else "refresh no")
+                emptyList()
+            }
             else -> throw IllegalArgumentException("unknown step $d")
         }
         val h = f.holder()
@@ -123,6 +128,7 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
             "peer_up" -> r.peerUp(at, e["index"].int(), if (e.has("rtt_ms")) e["rtt_ms"].long() else 0)
             "peer_rtt" -> r.peerRtt(at, e["index"].int(), e["rtt_ms"].long())
             "peer_down" -> r.peerDown(at, e["index"].int())
+            "counts" -> return listOf("counts sub_refreshes=${r.subRefreshes} sub_refreshes_limited=${r.subRefreshesLimited}")
             else -> throw IllegalArgumentException("unknown step $d")
         }
         return acts.map { it.line() }

@@ -93,6 +93,9 @@ def floor_step(f, at, e):
                          e["preempted"])
     elif d == "end":
         acts = f.end(at)
+    elif d == "needs_refresh":
+        acts = []
+        lines.append("refresh " + ("yes" if f.needs_refresh(bytes.fromhex(e["tag"]), e["spurt"]) else "no"))
     else:
         raise ValueError(d)
     out = [fl.fmt_action(a) for a in acts] + lines
@@ -419,6 +422,14 @@ def floor_scenarios():
         (0, claim_ev("deniz", 1, lab, local=False)), (10, dict(claim_ev("ayse", 1, lab), settle_ms=250)),
         (100, tick(250)), (199, tick(250)), (200, tick(250)), (210, tick(250))],
        settings={"claim_retry_ms": 200, "settle_cap_ms": 100, "remote_hold_ms": 200})
+    nr = lambda name, spurt: {"do": "needs_refresh", "tag": MTAG[name].hex(), "spurt": spurt}  # noqa: E731
+    sc("phone_needs_refresh", "a listener's late-entry check (v1.6, choice 32): a frame's spurt needs a refresh "
+       "with no record, or with a record whose profile is still 0; not once a TALKING gave the profile, not for the "
+       "phone's own spurt, and not for a spurt that has ended here", [
+        (0, nr("ayse", 3)), (10, claim_ev("ayse", 3, local=False)), (20, nr("ayse", 3)),
+        (30, frame_ev("ayse", 3, 0)), (40, nr("ayse", 3)), (50, talking_ev("ayse", 3, 0x30)), (60, nr("ayse", 3)),
+        (70, nr("ayse", 4)), (80, own(1)), (90, nr("phone", 1)), (100, release_ev("ayse", 3)), (110, nr("ayse", 3)),
+        (120, release_ev("deniz", 5)), (130, nr("deniz", 5))], role="phone")
     return S
 
 
@@ -468,7 +479,7 @@ def constants():
 
 
 FLOOR_SETTINGS = ("settle_cap_ms", "remote_hold_ms", "claim_retry_ms", "claim_sends", "late_ms")
-RELAY_SETTINGS = ("talking_every_ms", "frame_max_age_ms", "claim_max_age_ms")
+RELAY_SETTINGS = ("talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms")
 
 
 def floor_settings(d):
@@ -526,6 +537,8 @@ def settings_checks(kind):
         ("frame_max_age_past_the_top", {"frame_max_age_ms": 60001}),
         ("claim_max_age_one", {"claim_max_age_ms": 1}),
         ("claim_max_age_negative", {"claim_max_age_ms": -5}),
+        ("sub_refresh_min_zero", {"sub_refresh_min_ms": 0}),
+        ("sub_refresh_min_negative", {"sub_refresh_min_ms": -1}),
     ]
     return [{"name": n, "settings": d, "error": settings_verdict(kind, d)}
             for n, d in (floor_cases if kind == "floor" else relay_cases)]
@@ -595,6 +608,8 @@ def relay_step(r, at, e):
     if d == "admit":
         ok, acts = r.admit_claim(at, e["leg"], bytes.fromhex(e["hex"]), e.get("rx", at))
         return ["admit " + ("ok" if ok else "no")] + [rl.fmt_relay_action(a) for a in acts]
+    if d == "counts":
+        return ["counts " + " ".join("%s=%d" % kv for kv in r.counts())]
     if d == "client":
         acts = r.client(at, e["leg"], bytes.fromhex(e["hex"]), e.get("rx", at), e.get("verified", False))
     elif d == "peer":
@@ -944,6 +959,46 @@ def relay_scenarios():
         + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (100, C(0, m_frame("ayse", 1, 0)))]
         + [(1000 * k, T()) for k in range(1, 9)] + [(9000, C(0, m_release("ayse", 1))),
                                                      (9200, C(0, m_release("ayse", 1)))])
+
+    # v1.6 (choice 32): an unchanged SUB during a live spurt re-sends its CLAIM and
+    # TALKING, at most once per 250 ms per leg. Ayse talks on ops from leg 0; Deniz
+    # (leg 1) listens; Emre (leg 2) watches ops and listens on medic.
+    live = subs + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (60, C(0, m_frame("ayse", 1, 0)))]
+    counts = {"do": "counts"}
+    sc("refresh_within_a_live_spurt", "a listener's unchanged SUB during a live spurt gets the spurt's CLAIM then "
+       "a TALKING, as a late joiner does: it lost one of them and cannot play the frames (v1.6, choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (100, counts),
+        (400, C(1, m_sub([("deniz", "ops", "voice")]))), (400, counts)])
+    sc("refresh_rate_limited", "a leg's refreshes are at most one per 250 ms: over the limit an unchanged SUB "
+       "renews the lease and sends nothing; a late joiner's CLAIM and TALKING start the same clock (v1.6, "
+       "choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (200, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (349, C(1, m_sub([("deniz", "ops", "voice")]))), (350, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (500, C(3, m_sub([("cmd", "ops", "voice")]))), (600, C(3, m_sub([("cmd", "ops", "voice")]))),
+        (750, C(3, m_sub([("cmd", "ops", "voice")]))), (750, counts),
+        (800, {"do": "leg_down", "leg": 3}), (810, C(3, m_sub([("cmd", "ops", "voice")]))),
+        (820, C(3, m_sub([("cmd", "ops", "voice")]))), (820, counts)])
+    sc("refresh_with_nothing_live", "an unchanged SUB with no live spurt on its voice channels sends nothing and "
+       "counts nothing, and still renews the lease; a spurt live only on a channel the leg watches gives nothing "
+       "either (v1.6, choice 32)", subs + [
+        (30000, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (30000, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")]))), (30000, counts), (60000, T())]
+        + claim_steps(60010, 0, m_claim("ayse", 1)) + [
+        (60010, T()), (60100, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")]))), (60100, counts)])
+    sc("refresh_from_the_talkers_own_leg", "the talker's own unchanged SUB gets nothing of its own spurt, only "
+       "another live spurt on a channel it lists as voice (v1.6, choice 32)", subs + [
+        (5, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")])))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (60, C(0, m_frame("ayse", 1, 0))),
+        (100, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")]))), (100, counts)]
+        + claim_steps(200, 2, m_claim("emre", 1, room="medic")) + [(200, T()),
+        (250, C(2, m_frame("emre", 1, 0, room="medic"))),
+        (500, C(0, m_sub([("ayse", "ops", "voice"), ("ayse", "medic", "voice")]))), (500, counts)])
+    sc("refresh_not_on_a_changed_list", "a SUB that changes the leg's list keeps v1.5's behaviour: the late joiner's "
+       "CLAIM and TALKING for channels newly listed and the late listener's GRANT, but no refresh of a channel it "
+       "already listed (v1.6, choice 32)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice"), ("deniz", "medic", "voice")]))),
+        (500, C(2, m_sub([("emre", "ops", "voice"), ("emre", "medic", "voice")]))),
+        (900, C(1, m_sub([("deniz", "ops", "voice")], "ble"))), (900, counts)])
 
     # v1.6 (choice 33): the relay's timers and bounds, and its floors', as settings.
     sc("settings_relay_timers", "a relay's settle cap (100 ms), heartbeat (1 s), frame age bound (200 ms) and "

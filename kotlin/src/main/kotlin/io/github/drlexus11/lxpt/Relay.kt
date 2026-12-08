@@ -45,12 +45,15 @@ data class RelaySettings(
     val talkingEveryMs: Long = Relay.TALKING_EVERY_MS,
     val frameMaxAgeMs: Long = Relay.FRAME_MAX_AGE_MS,
     val claimMaxAgeMs: Long = Relay.CLAIM_MAX_AGE_MS,
+    val subRefreshMinMs: Long = Relay.SUB_REFRESH_MIN_MS,
 ) {
     init {
         for ((name, v) in listOf("talking_every_ms" to talkingEveryMs, "frame_max_age_ms" to frameMaxAgeMs,
             "claim_max_age_ms" to claimMaxAgeMs)) {
             if (v !in 1L..60000L) throw SettingsException("range", "lxpt relay settings: $name is $v, must be 1..60000")
         }
+        if (subRefreshMinMs !in 0L..60000L)
+            throw SettingsException("range", "lxpt relay settings: sub_refresh_min_ms is $subRefreshMinMs, must be 0..60000")
     }
 }
 
@@ -66,6 +69,7 @@ class Relay(
         const val YIELD_AGAIN_MS = 1000L
         const val FRAME_MAX_AGE_MS = 500L
         const val CLAIM_MAX_AGE_MS = 1200L // a CLAIM older than this when processed is dropped (choice 30)
+        const val SUB_REFRESH_MIN_MS = 250L // a leg's unchanged SUB re-sends live spurts at most this often (choice 32)
         // Lateness by media time (floor-v1.md section 5): a live spurt's frame more
         // than LATE_MS behind its schedule is a backlog and is never forwarded. The
         // floor keeps the schedule (Floor.keepSchedule, with the re-anchor) for relays
@@ -108,6 +112,15 @@ class Relay(
 
     private val granted = arrayOfNulls<Granted>(limits.legs)
     private val admitted = Array(limits.legs) { longArrayOf(Floor.NEVER, Floor.NEVER) }
+
+    /** Per client leg, when a SUB of its last got it the live spurts' CLAIM and TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32). */
+    private val pairedAt = LongArray(limits.legs) { Floor.NEVER }
+
+    /** Counters a host reads (C11): unchanged SUBs answered with a refresh, and those the rate limit left unanswered (choice 32). */
+    var subRefreshes = 0L
+        private set
+    var subRefreshesLimited = 0L
+        private set
     private val peers = Array(limits.peers) { PeerSlot() }
     private val channels = HashMap<Bk, Chan>()
     private val counters = Counters(limits.talkers)
@@ -392,6 +405,7 @@ class Relay(
     fun legDown(now: Long, leg: Int): List<RelayAction> {
         legs[leg] = null
         granted[leg] = null
+        pairedAt[leg] = Floor.NEVER
         admitted[leg][0] = Floor.NEVER
         admitted[leg][1] = Floor.NEVER
         return take()
@@ -447,18 +461,58 @@ class Relay(
             leg.entries.add(e)
         }
         legs[i] = leg
+        if (old != null && entrySet(leg) == entrySet(old)) {
+            refresh(now, i, leg) // an unchanged list: nothing is new on it (choice 32)
+            return
+        }
+        var paired = false
         for (k in (seen - before).sorted()) {
             val ch = channels[k]!!
             for (rec in ch.floor.lives()) {
                 if (rec.profile == 0 || (rec.local && rec.src == i)) continue
                 send('c', i, rec.blob)
                 send('c', i, talking(ch, rec))
+                paired = true
             }
         }
+        if (paired) pairedAt[i] = now
         // Late listener (v1.5, choice 31): a voice leg new on the channel.
         for (e in leg.entries.sortedBy { Bk(it.channelTag) }) {
             val k = Bk(e.channelTag)
             if (e.mode == SubMode.VOICE && k !in voiceBefore) regrantFor(channels[k]!!, listOf(e.memberTag), i)
+        }
+    }
+
+    /** A leg's list as a set of (channel, member tag, mode); the carrier is not compared (choice 32). */
+    private fun entrySet(leg: Leg) = leg.entries.map { Triple(Bk(it.channelTag), Bk(it.memberTag), it.mode) }.toSet()
+
+    /**
+     * A SUB from leg [i] whose list is unchanged: its listener may have lost a live
+     * spurt's CLAIM or TALKING and cannot play it (v1.6, choice 32). The CLAIM then a
+     * TALKING of each live spurt with a known profile on every channel the leg lists as
+     * voice, in tag order, but its own; as a late joiner gets them. At most once per
+     * sub_refresh_min_ms per leg; with nothing live, or over the limit, the SUB only
+     * renewed the lease.
+     */
+    private fun refresh(now: Long, i: Int, leg: Leg) {
+        val pairs = ArrayList<Pair<Chan, SpurtRec>>()
+        for (e in leg.entries.sortedBy { Bk(it.channelTag) }) {
+            if (e.mode != SubMode.VOICE) continue
+            val ch = channels[Bk(e.channelTag)]!!
+            for (rec in ch.floor.lives()) {
+                if (rec.profile != 0 && !(rec.local && rec.src == i)) pairs.add(ch to rec)
+            }
+        }
+        if (pairs.isEmpty()) return
+        if (now - pairedAt[i] < settings.subRefreshMinMs) {
+            subRefreshesLimited++
+            return
+        }
+        pairedAt[i] = now
+        subRefreshes++
+        for ((ch, rec) in pairs) {
+            send('c', i, rec.blob)
+            send('c', i, talking(ch, rec))
         }
     }
 
@@ -626,6 +680,7 @@ class Relay(
             if (leg != null && now >= leg.leaseUntil) {
                 legs[i] = null
                 granted[i] = null
+                pairedAt[i] = Floor.NEVER
             }
         }
         for (p in peers) {

@@ -288,6 +288,18 @@ class Floor(
         recs.filter { it.spurt == spurt && it.tag.contentEquals(tag) && (ended || it.state != SpurtState.ENDED) }
             .minWithOrNull(compareBy<SpurtRec> { it.state.rank }.then(byOrder))
 
+    /**
+     * A listener's late-entry check (v1.6, choice 32): whether a FRAME's clear header
+     * (talker tag, spurt) names a spurt this phone cannot play for want of its CLAIM or
+     * TALKING, which its relay re-sends on an unchanged SUB. True with no record, or a
+     * record whose profile is still 0; false for a spurt that has ended here and for the
+     * phone's own. The host applies the timing (floor-v1.md section 5.7).
+     */
+    fun needsRefresh(tag: ByteArray, spurt: Long): Boolean {
+        val rec = findTag(tag, spurt, ended = true) ?: return true
+        return rec.state != SpurtState.ENDED && !rec.own && rec.profile == 0
+    }
+
     fun lives(): List<SpurtRec> = sorted(SpurtState.LIVE)
 
     fun holder(): SpurtRec? = lives().firstOrNull()

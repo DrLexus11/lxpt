@@ -144,6 +144,11 @@ v1.5 did, and every v1.5 scenario in the fixtures runs on the defaults.
 | relay | `talking_every_ms` | 2000 | 1..60000 |
 | relay | `frame_max_age_ms` | 500 | 1..60000 |
 | relay | `claim_max_age_ms` | 1200 | 1..60000 |
+| relay | `sub_refresh_min_ms` | 250 | 0..60000 |
+
+`sub_refresh_min_ms` is the late-entry refresh's rate limit per leg
+(section 5.4, SUB; choice 32); 0 sends a refresh on every unchanged SUB that
+finds a live spurt.
 
 **Two couplings.** The remote hold is the time a relay lets a better remote
 claim with no evidence hold back its own clients' claims (choice 1). Two
@@ -163,7 +168,8 @@ other timers must fit inside it:
   TALKING can arrive even with no loss at all.
 
 A set that breaks a range or a coupling is **refused when it is built**, in
-one line naming the field or the two values (Python `SettingsError`, a
+one line naming the field, or the two fields of a coupling (Python and Kotlin
+give the values too; Python `SettingsError`, a
 `ValueError`; Kotlin `SettingsException`, an `IllegalArgumentException`; C++
 `check_settings()` gives the verdict and a static message, and `init()`
 returns false). The verdict is `range` or `coupling`, the same in all three
@@ -461,6 +467,19 @@ dropped; from one that is, anything at all refreshes its `last_heard`.
   one the last GRANT sent the talker's leg for this spurt named. If no frame
   of that spurt has arrived yet (`last_seq` is -1), the GRANT is **owed**
   instead, and goes when its first frame arrives (5.4, FRAME).
+  **Refresh** (v1.6, choice 32): a SUB whose list is **unchanged** (the same
+  set of channel tag, member tag and mode after the rules above; the carrier
+  is not compared) takes neither of those paths, since nothing on it is new.
+  Its listener may have lost a live spurt's CLAIM or TALKING and cannot play
+  it (5.7). For every channel the leg lists as **voice**, in tag order, the
+  CLAIM then a TALKING of each live spurt whose profile is known, not the
+  leg's own: the late joiner's pairs, in the late joiner's order. At most once
+  per `sub_refresh_min_ms` (250 ms) per leg: the leg keeps when a SUB of its
+  last got it pairs (a refresh, or a late joiner's that sent any), and an
+  unchanged SUB inside that time only renews the lease and sends nothing. One
+  that finds nothing live sends nothing and starts no wait. `leg_down` and the
+  lease's end clear the clock. The relay counts refreshes sent
+  (`sub_refreshes`) and those the limit held back (`sub_refreshes_limited`).
 - **PEER** (peer only): replaces the summary; the first entry per channel tag,
   each only if its channel exists or can be created; members kept sorted and
   distinct. For every channel newly listed, the CLAIM and a TALKING of each
@@ -588,6 +607,42 @@ fit ends the list. The stall p99 saturates at 65535.
 4. Channels no leg and no peer lists, whose floor holds only ended records,
    are freed.
 
+### 5.7 A listener's refresh (client rule, v1.6)
+
+This rule binds phones and other hosts that listen; the cores do not run it.
+A phone plays a spurt only after a **verified CLAIM** for it, and with its
+profile from the GRANT or a TALKING (4.2). If it lost the CLAIM or the
+TALKING, every FRAME of that spurt is unplayable until the next heartbeat,
+up to `talking_every_ms` (2 s) later. The relay re-sends both on an
+unchanged SUB (5.4, SUB; choice 32), so the listener asks for them:
+
+1. A FRAME arrives for (channel, talker tag, spurt) on a channel the phone
+   lists as voice.
+2. The phone asks its floor `needs_refresh(talker tag, spurt)` (Kotlin
+   `needsRefresh`). It is true with **no record** (no verified CLAIM yet) or
+   a record whose **profile is still 0**; false for the phone's own spurt and
+   for one that has **ended** here (a re-sent CLAIM cannot bring it back).
+   If false, the frame goes on as before.
+3. If true, the frame is not played. The phone re-sends its **current SUB,
+   unchanged** (the same entries; a changed list takes the late joiner's path
+   instead and refreshes only newly listed channels), unless it re-sent one
+   for this spurt less than **250 ms** ago, or its first re-send for this
+   spurt was more than **2 s** ago. Past 2 s it stops: the heartbeat has
+   come round by then, and a spurt it still cannot play is one the relay
+   does not hold live.
+4. The relay renews the lease and, unless its own limit (`sub_refresh_min_ms`)
+   holds it back, sends the CLAIM then a TALKING of each live spurt on the
+   leg's voice channels, the phone's own excepted.
+5. The phone verifies the CLAIM and passes it to its floor, then the
+   TALKING; `needs_refresh` turns false, and the spurt's next FRAME plays.
+   A FRAME that arrived before the CLAIM is not played late.
+
+The phone keeps the 250 ms and 2 s clocks per (channel, talker tag, spurt),
+and may forget them when the spurt ends. A refresh SUB also renews the lease,
+which is harmless. The first FRAME of a spurt can race its own CLAIM at a
+relay that forwards both at once; the phone's re-send then costs one SUB and,
+at most, one redundant pair.
+
 ## 6. Fixtures and conformance
 
 `fixtures/lxpt_floor_v1.json` holds floor scenarios: a role, a channel tag, a
@@ -608,7 +663,10 @@ recorded as one cross-check line each (`floor_settings/<name>`,
 `fixtures/lxpt_relay_v1.json` holds relay scenarios: a relay hash, limits and
 a talk limit, then steps whose `expect` is `admit ok|no` (for an admit) and
 every action line: `send c<leg>|p<index> <hex>` and
-`note <channel tag hex> <action line>`. Scenarios named `sim_R0` to `sim_R2`
+`note <channel tag hex> <action line>`. A `counts` step reads the relay's
+counters, `counts sub_refreshes=<n> sub_refreshes_limited=<n>` (v1.6). A
+floor `needs_refresh` step gives `refresh yes|no` (5.7) before its `holder`
+line. Scenarios named `sim_R0` to `sim_R2`
 are every call the simulator's fixture run made into each of its three relays,
 so the decisions the simulator gate rests on are replayed by every
 implementation; runs of idle ticks are compressed into `ticks` steps whose
@@ -1080,6 +1138,35 @@ rule open or a rule failed the gate, v1 chose:
       window but cannot close it: a phone may key at any moment, and the
       relay's settle window ends the race only for claims it holds.
 
+32. **A relay refreshes a listener on an unchanged SUB** (v1.6). A phone plays
+    a spurt only after a verified CLAIM, and needs its profile from the GRANT
+    or a TALKING; that conservative reading stays. A listener that lost
+    either could not play the spurt until the relay's next heartbeat, up to
+    2 s of a talker's words. The listener now re-sends its current SUB (5.7)
+    and the relay answers an unchanged SUB with the late joiner's pairs for
+    every live spurt on the leg's voice channels (5.4, SUB). **No wire
+    change:** the SUB, CLAIM and TALKING are v1's, and a v0.6.0 relay simply
+    renews the lease. **Bounds:** once per `sub_refresh_min_ms` (250 ms) per
+    leg, whatever the SUB rate, so a phone's burst of SUBs costs at most one
+    pair per live spurt per 250 ms on its leg. A late joiner's pairs start the
+    same clock, since they are the same bytes. A SUB that finds nothing live
+    starts no wait, so a phone's lease renewal never delays a refresh it
+    needs a moment later. Watch channels are left out (their legs get no
+    frames to play), and so are the leg's own spurts and spurts whose profile
+    is still 0, as for a late joiner. **What "unchanged" means:** the same
+    set of (channel tag, member tag, mode); the carrier is not compared, as a
+    phone that moves from TCP to BLE has not listed anything new. A changed
+    list keeps v1.5's paths: the late joiner's pairs for channels newly
+    listed and the late listener's GRANT, and no refresh of a channel it
+    already listed. **Cost:** a phone's periodic lease renewal now also gets
+    the pairs of whatever is live on its voice channels (168 + 18 B a
+    spurt, once per renewal). In C++, 8 B a leg and two counters,
+    `sizeof(Relay<>)` 72,528 to 72,608 B. **Helper:** each floor's
+    `needs_refresh` (Kotlin `needsRefresh`) gives step 2 of 5.7, so hosts
+    judge "cannot play" alike; the timing stays the host's. **Considered and
+    not done:** a new message to repeat a spurt's key context. The refresh
+    gives the same repair with v1's messages; the message type is left for a
+    later version if the refresh proves too coarse.
 33. **Timers and bounds are settings** (v1.6). A deployment's requirements
     may ask for a faster floor than v1's timers give: a claim retried at the
     carrier's slot period rather than every 600 ms, a shorter settle cap, a
