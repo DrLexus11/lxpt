@@ -270,7 +270,7 @@ class Relay {
 
   const RelaySettings& settings() const { return s_; }
 
-  // Counters a host reads (C11): unchanged SUBs answered with a refresh, and
+  // Counters a host reads: unchanged SUBs answered with a refresh, and
   // those the refresh's rate limit left unanswered (v1.6, choice 32).
   uint32_t sub_refreshes() const { return sub_refreshes_; }
   uint32_t sub_refreshes_limited() const { return sub_refreshes_limited_; }

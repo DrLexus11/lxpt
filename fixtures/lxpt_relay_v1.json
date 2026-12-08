@@ -1736,7 +1736,7 @@
   },
   {
    "name": "late_listener_memory",
-   "note": "the last GRANT is kept per client leg and forgotten with it: a listener named before costs no GRANT, one the talker's leg forgot does (leg_down, lease expiry); a peer's summary that expired counts again from nothing; one SUB or one PEER growing two channels gives a GRANT on each, in tag order (v1.5, choice 31)",
+   "note": "the last GRANT is kept per client leg and forgotten with it: a listener named before costs no GRANT, one the talker's leg forgot does (leg_down, lease expiry); a peer's summary that expired counts again from nothing; one SUB or one PEER growing two channels gives a GRANT on each, in tag order (v1.5, choice 31); since v1.6 an unchanged SUB during the live spurt also gets its leg the spurt's CLAIM and TALKING (choice 32)",
    "relay_hash": "eabc70342a26f6421137652712c4cff2",
    "limits": {
     "channels": 32,

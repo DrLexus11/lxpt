@@ -148,7 +148,7 @@ class Relay:
         # Per client leg, when a SUB of its last got it the live spurts' CLAIM and
         # TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32).
         self.paired_at = [NEVER] * self.limits.legs
-        # Counters a host reads (C11): unchanged SUBs answered and refused by the limit.
+        # Counters a host reads: unchanged SUBs answered, and held back by the limit (choice 32).
         self.sub_refreshes = 0
         self.sub_refreshes_limited = 0
         # Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input.

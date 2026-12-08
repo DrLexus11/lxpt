@@ -810,7 +810,8 @@ def relay_scenarios():
     sc("late_listener_memory", "the last GRANT is kept per client leg and forgotten with it: a listener named "
        "before costs no GRANT, one the talker's leg forgot does (leg_down, lease expiry); a peer's summary that "
        "expired counts again from nothing; one SUB or one PEER growing two channels gives a GRANT on each, in tag "
-       "order (v1.5, choice 31)", sorted(mem + keep, key=lambda x: x[0]), talk_limit_s=200)
+       "order (v1.5, choice 31); since v1.6 an unchanged SUB during the live spurt also gets its leg the spurt's "
+       "CLAIM and TALKING (choice 32)", sorted(mem + keep, key=lambda x: x[0]), talk_limit_s=200)
     sc("late_listener_before_the_first_frame", "a listener joins after the GRANT but before any frame of the "
        "spurt has arrived: that GRANT may have been lost, and the talker's phone may still be claiming, so the GRANT "
        "the listener is owed waits for the spurt's first frame, which proves the first one got through (v1.5, "

@@ -211,7 +211,7 @@ time:
 
 | Profile | Nominal | Worst case |
 | --- | --- | --- |
-| ULBW, VLBW, LBW (Codec2) | 40, 64, 80 B | fixed; exactly these (Codec payloads, below) |
+| ULBW, VLBW, LBW (Codec2) | 40, 64, 80 B | fixed; exactly these, or twice them with redundancy on (Codec payloads and Codec2 redundancy, below) |
 | MQ (Opus 8 kbit/s, 60 ms) | 60 B | VBR |
 | HQ (Opus 16 kbit/s, 60 ms) | 120 B | VBR; seen up to ~119 B on the bench |
 

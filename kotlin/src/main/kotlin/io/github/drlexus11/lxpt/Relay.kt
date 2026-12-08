@@ -121,7 +121,7 @@ class Relay(
     /** Per client leg, when a SUB of its last got it the live spurts' CLAIM and TALKING (a late joiner's, or a refresh): the refresh's rate limit (choice 32). */
     private val pairedAt = LongArray(limits.legs) { Floor.NEVER }
 
-    /** Counters a host reads (C11): unchanged SUBs answered with a refresh, and those the rate limit left unanswered (choice 32). */
+    /** Counters a host reads: unchanged SUBs answered with a refresh, and those the rate limit left unanswered (choice 32). */
     var subRefreshes = 0L
         private set
     var subRefreshesLimited = 0L

@@ -1,7 +1,8 @@
 # lxpt floor and relay cores v1.6
 
-**v1.6** (lxpt 0.7.0) brings the cores to the talk-path contract's protocol
-rules. It adds no message and changes no byte here; the one wire change of
+**v1.6** (lxpt 0.7.0) adds the protocol rules a talk path with bounded
+timing needs: tunable timers, a fast repair for a listener who missed a
+spurt's start, and admission by measured load. It adds no message and changes no byte here; the one wire change of
 the release, Codec2 single-loss redundancy, is a payload length in
 [wire-v1.md](wire-v1.md) (decision 20).
 - **Settings** (choice 33): the floor's and relay's timers and bounds are
@@ -139,6 +140,8 @@ section 3.1). Everything else is fixed.
 | `YIELD_AGAIN_MS` | 1000 | a yielded local talker still sending gets its YIELD again at most once per this |
 | `FRAME_MAX_AGE_MS` | 500, **setting** | a frame older than this when processed is not forwarded |
 | `CLAIM_MAX_AGE_MS` | 1200, **setting** | a client's CLAIM older than this when processed is refused (choice 30) |
+| `SUB_REFRESH_MIN_MS` | 250, **setting** | a leg's unchanged SUB gets the live spurts' CLAIM and TALKING at most once per this (v1.6, choice 32) |
+| `OCCUPANCY_MAX_PERMILLE` | 1000, **setting** | a new claim is refused when a carrier it would use reads above this (v1.6, choice 34) |
 | `LATE_MS`, `REANCHOR_AFTER` | 800 (**setting**), 5 | a frame this far behind its spurt's schedule is late: a relay does not forward it, and it does not resume a lost spurt; this many late frames in a row at real-time pace re-anchor the schedule, at relays and phones alike (v1.2) |
 | frame time | ULBW 400, VLBW 320, LBW 200, MQ and HQ 60 ms | per profile, for the schedule (LXST's frame times) |
 | claims per client leg | 2 per 1000 ms | admission (section 5.3) |
@@ -1138,7 +1141,9 @@ rule open or a rule failed the gate, v1 chose:
     granted by its own relay, which sees the change in this relay's PEER and
     applies the same rule), only live ones, never for the talker's own SUB or
     its own tag, and only for a listener the talker was not told of: a SUB or
-    PEER refresh that adds nobody sends nothing, and neither does a listener
+    PEER refresh that adds nobody sends no GRANT (since v1.6 an unchanged SUB
+    gets its leg the live spurts' CLAIM and TALKING, choice 32), and neither
+    does a listener
     the last GRANT to the talker's leg for this spurt already named (a member
     back after a partition, a second leg of a member already reached). The
     relay keeps that GRANT per client leg, not per spurt: a GRANT goes to a
@@ -1196,7 +1201,12 @@ rule open or a rule failed the gate, v1 chose:
     judge "cannot play" alike; the timing stays the host's. **Considered and
     not done:** a new message to repeat a spurt's key context. The refresh
     gives the same repair with v1's messages; the message type is left for a
-    later version if the refresh proves too coarse.
+    later version if the refresh proves too coarse. **The simulator:** the
+    refresh shifts its random stream (phones renew their lease every 20 s),
+    so it was judged by section 7's sweep, seeds 1-200 on both topologies
+    against v1.5: no gated count rose significantly (convergence violations
+    in 9 runs of 400 at v1.5 and 4 at v1.6; short-stall frees 5 and 6,
+    one-sided exact p = 0.5; every other gated count 0 in both).
 33. **Timers and bounds are settings** (v1.6). A deployment's requirements
     may ask for a faster floor than v1's timers give: a claim retried at the
     carrier's slot period rather than every 600 ms, a shorter settle cap, a
@@ -1217,10 +1227,10 @@ rule open or a rule failed the gate, v1 chose:
     each floor keeps a copy of its settings (40 B), about 1.3 KB in
     `Relay<>`.
 
-34. **Admission by measured occupancy** (v1.6). The talk-path contract's C7: a
-    floor request is admitted only if the carrier's measured occupancy leaves
-    room for the stream, and refused at once otherwise; a declared bitrate is
-    never used. A relay now takes each carrier's measured occupancy from its
+34. **Admission by measured occupancy** (v1.6). A floor request should be
+    admitted only if the carrier's measured occupancy leaves room for the
+    stream, and refused at once otherwise; a declared bitrate is never used,
+    since carriers' declared bitrates are guesses. A relay now takes each carrier's measured occupancy from its
     driver (`set_occupancy`, per mille) and refuses a new claim when a carrier
     it would use reads above `occupancy_max_permille` (5.3). **Which carriers:**
     the claimer's leg's (its frames come in on it) and every voice leg's on
@@ -1233,10 +1243,10 @@ rule open or a rule failed the gate, v1 chose:
     before the leg's rate budget, so a retry of a claim already admitted still
     passes (refusing it could end a spurt already granted), and a refusal
     spends none of the leg's budget. **Default: no input, admit**, and the
-    threshold defaults to 1000, which nothing reads above: the contract sets
-    the value from measurements (its section 8), and this release does not
-    guess one. **Not exempt:** Emergency claims are refused like any other;
-    whether they should pass a full carrier is left to the contract. A
+    threshold defaults to 1000, which nothing reads above: the value is to be
+    set from each carrier's measurements, and this release does not guess
+    one. **Not exempt:** Emergency claims are refused like any other; whether
+    they should pass a full carrier is left open. A
     phone-hosted relay has no occupancy source and stays at no input. **Cost:**
     in C++, the occupancy per carrier and a counter, `sizeof(Relay<>)` 72,608
     to 72,640 B.
