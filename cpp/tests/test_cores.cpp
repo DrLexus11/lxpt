@@ -240,6 +240,7 @@ static RelaySettings relay_settings_from(const Value& d) {
   if (d.has("frame_max_age_ms")) s.frame_max_age_ms = d["frame_max_age_ms"].i;
   if (d.has("claim_max_age_ms")) s.claim_max_age_ms = d["claim_max_age_ms"].i;
   if (d.has("sub_refresh_min_ms")) s.sub_refresh_min_ms = d["sub_refresh_min_ms"].i;
+  if (d.has("occupancy_max_permille")) s.occupancy_max_permille = int32_t(d["occupancy_max_permille"].i);
   return s;
 }
 
@@ -432,7 +433,13 @@ static void run_relay(const Value& f) {
         core([&] { relay->peer_down(at, index, sink); });
       } else if (d == "counts") {
         head.push_back("counts sub_refreshes=" + std::to_string(relay->sub_refreshes()) +
-                       " sub_refreshes_limited=" + std::to_string(relay->sub_refreshes_limited()));
+                       " sub_refreshes_limited=" + std::to_string(relay->sub_refreshes_limited()) +
+                       " occupancy_refused=" + std::to_string(relay->occupancy_refused()));
+      } else if (d == "occupancy") {
+        const std::string c = e["carrier"].s;
+        const Carrier car = c == "ip" ? Carrier::Ip : c == "ble" ? Carrier::Ble : c == "gfsk" ? Carrier::Gfsk : Carrier::Halow;
+        const int32_t pm = e["permille"].kind == Value::Int ? int32_t(e["permille"].i) : -1;
+        core([&] { relay->set_occupancy(car, pm); });
       } else {
         check(false, name + ": unknown step " + d);
       }

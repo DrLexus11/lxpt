@@ -479,7 +479,8 @@ def constants():
 
 
 FLOOR_SETTINGS = ("settle_cap_ms", "remote_hold_ms", "claim_retry_ms", "claim_sends", "late_ms")
-RELAY_SETTINGS = ("talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms")
+RELAY_SETTINGS = ("talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms",
+                  "occupancy_max_permille")
 
 
 def floor_settings(d):
@@ -539,6 +540,10 @@ def settings_checks(kind):
         ("claim_max_age_negative", {"claim_max_age_ms": -5}),
         ("sub_refresh_min_zero", {"sub_refresh_min_ms": 0}),
         ("sub_refresh_min_negative", {"sub_refresh_min_ms": -1}),
+        ("occupancy_max_zero", {"occupancy_max_permille": 0}),
+        ("occupancy_max_at_the_top", {"occupancy_max_permille": 1000}),
+        ("occupancy_max_past_the_top", {"occupancy_max_permille": 1001}),
+        ("occupancy_max_negative", {"occupancy_max_permille": -1}),
     ]
     return [{"name": n, "settings": d, "error": settings_verdict(kind, d)}
             for n, d in (floor_cases if kind == "floor" else relay_cases)]
@@ -610,6 +615,9 @@ def relay_step(r, at, e):
         return ["admit " + ("ok" if ok else "no")] + [rl.fmt_relay_action(a) for a in acts]
     if d == "counts":
         return ["counts " + " ".join("%s=%d" % kv for kv in r.counts())]
+    if d == "occupancy":
+        r.set_occupancy(e["carrier"], e["permille"])
+        return []
     if d == "client":
         acts = r.client(at, e["leg"], bytes.fromhex(e["hex"]), e.get("rx", at), e.get("verified", False))
     elif d == "peer":
@@ -1017,6 +1025,36 @@ def relay_scenarios():
         + claim_steps(10, 0, m_claim("ayse", 1)) + [
         (10, T()), (100, C(0, m_frame("ayse", 1, 0))), (160, C(0, m_frame("ayse", 1, 1))),
         (620, C(0, m_frame("ayse", 1, 2))), (681, C(0, m_frame("ayse", 1, 3)))], settings={"late_ms": 400})
+
+    # v1.6 (choice 34): admission by measured occupancy.
+    occ = lambda carrier, permille: {"do": "occupancy", "carrier": carrier, "permille": permille}  # noqa: E731
+    ble1 = (0, C(1, m_sub([("deniz", "ops", "voice")], "ble")))
+    sc("occupancy_refused_above_threshold", "a new claim is refused at once with BUSY rate_limited and no holder "
+       "when a carrier it would use (the claimer's leg's, or a voice leg's on the channel) reads above the "
+       "threshold, 701 against 700 here (the host hands a refused claim in no further); counted, not charged to the leg's rate budget, and no holder's CLAIM "
+       "even while a spurt is live (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 701))]
+        + [(10, A(0, m_claim("ayse", 1))), (10, counts), (20, occ("ble", 650))]
+        + claim_steps(30, 0, m_claim("ayse", 1)) + [(30, T()), (40, occ("ble", 900)),
+        (50, A(1, m_claim("deniz", 1))), (50, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_admitted_at_or_below", "a claim is admitted with its carriers at the threshold (700), with a "
+       "busy carrier no leg on the channel uses, and as a retry of a spurt already admitted whatever the "
+       "occupancy (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 700)), (5, occ("gfsk", 1000))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, occ("ble", 1000))]
+        + claim_steps(610, 0, m_claim("ayse", 1)) + claim_steps(700, 2, m_claim("emre", 1, room="medic"))
+        + [(700, T()), (700, counts)], settings={"occupancy_max_permille": 700})
+    sc("occupancy_no_input", "no input means admit: none given, one cleared with null, one cleared with a "
+       "negative value, and the default threshold (1000) refuses nothing (v1.6, choice 34)", subs + [ble1]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, C(0, m_release("ayse", 1))),
+        (30, occ("ble", 900)), (40, occ("ble", None))]
+        + claim_steps(1100, 1, m_claim("deniz", 1)) + [(1100, T()), (1200, C(1, m_release("deniz", 1))),
+        (1300, occ("ip", 950)), (1310, occ("ip", -1))]
+        + claim_steps(2400, 0, m_claim("ayse", 2)) + [(2400, T()), (2400, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_default_threshold", "at the default threshold (1000) a carrier at 1000 per mille, or reported "
+       "past it, is not above it: admitted (v1.6, choice 34)", subs + [(5, occ("ip", 1000))]
+        + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (20, C(0, m_release("ayse", 1))),
+        (30, occ("ip", 5000))] + claim_steps(1100, 1, m_claim("deniz", 1)) + [(1100, T()), (1100, counts)])
 
     for name, trace in sim_traces():
         sc(name, "a trace recorded at this relay in python/sim.py's fixture run", trace)

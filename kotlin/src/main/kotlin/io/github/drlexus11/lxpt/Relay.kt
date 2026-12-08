@@ -46,6 +46,7 @@ data class RelaySettings(
     val frameMaxAgeMs: Long = Relay.FRAME_MAX_AGE_MS,
     val claimMaxAgeMs: Long = Relay.CLAIM_MAX_AGE_MS,
     val subRefreshMinMs: Long = Relay.SUB_REFRESH_MIN_MS,
+    val occupancyMaxPermille: Int = Relay.OCCUPANCY_MAX_PERMILLE,
 ) {
     init {
         for ((name, v) in listOf("talking_every_ms" to talkingEveryMs, "frame_max_age_ms" to frameMaxAgeMs,
@@ -54,6 +55,8 @@ data class RelaySettings(
         }
         if (subRefreshMinMs !in 0L..60000L)
             throw SettingsException("range", "lxpt relay settings: sub_refresh_min_ms is $subRefreshMinMs, must be 0..60000")
+        if (occupancyMaxPermille !in 0..1000)
+            throw SettingsException("range", "lxpt relay settings: occupancy_max_permille is $occupancyMaxPermille, must be 0..1000")
     }
 }
 
@@ -70,6 +73,8 @@ class Relay(
         const val FRAME_MAX_AGE_MS = 500L
         const val CLAIM_MAX_AGE_MS = 1200L // a CLAIM older than this when processed is dropped (choice 30)
         const val SUB_REFRESH_MIN_MS = 250L // a leg's unchanged SUB re-sends live spurts at most this often (choice 32)
+        /** Admission by measured occupancy (choice 34): 1000 refuses nothing; the threshold is the deployment's, from measurements. */
+        const val OCCUPANCY_MAX_PERMILLE = 1000
         // Lateness by media time (floor-v1.md section 5): a live spurt's frame more
         // than LATE_MS behind its schedule is a backlog and is never forwarded. The
         // floor keeps the schedule (Floor.keepSchedule, with the re-anchor) for relays
@@ -121,6 +126,29 @@ class Relay(
         private set
     var subRefreshesLimited = 0L
         private set
+
+    /** New claims refused by measured occupancy (choice 34). */
+    var occupancyRefused = 0L
+        private set
+
+    /** Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input. */
+    private val occupancy = HashMap<Carrier, Int>()
+
+    /**
+     * The measured channel occupancy of [carrier], per mille, from its driver (v1.6, choice
+     * 34). Null or negative clears it (no input: admit); above 1000 counts as 1000. A new
+     * claim is refused when a carrier it would use reads above occupancy_max_permille.
+     */
+    fun setOccupancy(carrier: Carrier, permille: Int?) {
+        if (permille == null || permille < 0) occupancy.remove(carrier) else occupancy[carrier] = minOf(permille, 1000)
+    }
+
+    /** The highest occupancy of the carriers a new claim on [tag] from [leg] would use: the claimer's leg's and every voice leg's on the channel; null with no input. */
+    private fun occupancyFor(tag: ByteArray, leg: Int): Int? {
+        val carriers = legsOn(tag, true).map { it.leg.carrier }.toMutableSet()
+        legs[leg]?.let { carriers.add(it.carrier) }
+        return carriers.mapNotNull { occupancy[it] }.maxOrNull()
+    }
     private val peers = Array(limits.peers) { PeerSlot() }
     private val channels = HashMap<Bk, Chan>()
     private val counters = Counters(limits.talkers)
@@ -376,6 +404,13 @@ class Relay(
         val last = counters.last(ch.tag, who(m.publicKey))
         if (last != null && m.spurt < last) return false
         if (last != null && m.spurt == last) return true
+        val occ = occupancyFor(ch.tag, leg)
+        if (occ != null && occ > settings.occupancyMaxPermille) {
+            // Admission by measured occupancy (choice 34): refused at once, no holder.
+            occupancyRefused++
+            send('c', leg, busy(ch, m.talkerTag, m.spurt, null, BusyReason.RATE_LIMITED))
+            return false
+        }
         val adm = admitted[leg]
         if (now - adm[0] < 1000) {
             val holder = ch.floor.holder()

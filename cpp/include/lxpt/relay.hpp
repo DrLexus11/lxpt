@@ -36,6 +36,10 @@ static const int64_t TALKING_EVERY_MS = 2000;
 static const int64_t YIELD_AGAIN_MS = 1000;
 static const int64_t FRAME_MAX_AGE_MS = 500;
 static const int64_t CLAIM_MAX_AGE_MS = 1200;  // a CLAIM older than this when processed is dropped (choice 30)
+// Admission by measured occupancy (choice 34): a new claim is refused when a carrier it
+// would use is busier than this, per mille. 1000 refuses nothing: the threshold is the
+// deployment's, set from measurements.
+static const int32_t OCCUPANCY_MAX_PERMILLE = 1000;
 static const int64_t SUB_REFRESH_MIN_MS = 250;  // a leg's unchanged SUB re-sends live spurts at most this often (choice 32)
 // Lateness by media time (floor-v1.md section 5): a live spurt's frame more than
 // LATE_MS behind its schedule is a backlog and is never forwarded. The floor keeps
@@ -63,12 +67,14 @@ struct RelaySettings {
   int64_t frame_max_age_ms;
   int64_t claim_max_age_ms;
   int64_t sub_refresh_min_ms;
+  int32_t occupancy_max_permille;
   RelaySettings()
       : floor(),
         talking_every_ms(TALKING_EVERY_MS),
         frame_max_age_ms(FRAME_MAX_AGE_MS),
         claim_max_age_ms(CLAIM_MAX_AGE_MS),
-        sub_refresh_min_ms(SUB_REFRESH_MIN_MS) {}
+        sub_refresh_min_ms(SUB_REFRESH_MIN_MS),
+        occupancy_max_permille(OCCUPANCY_MAX_PERMILLE) {}
 };
 
 // Whether a set of relay settings is valid, its floor settings included.
@@ -85,6 +91,8 @@ inline SettingsVerdict check_settings(const RelaySettings& s) {
     return verdict(Verdict::Range, "lxpt relay settings: claim_max_age_ms must be 1..60000");
   if (s.sub_refresh_min_ms < 0 || s.sub_refresh_min_ms > 60000)
     return verdict(Verdict::Range, "lxpt relay settings: sub_refresh_min_ms must be 0..60000");
+  if (s.occupancy_max_permille < 0 || s.occupancy_max_permille > 1000)
+    return verdict(Verdict::Range, "lxpt relay settings: occupancy_max_permille must be 0..1000");
   return verdict(Verdict::Ok, nullptr);
 }
 
@@ -118,7 +126,8 @@ class Relay {
       admitted_[i][0] = admitted_[i][1] = NEVER;
       paired_at_[i] = NEVER;
     }
-    sub_refreshes_ = sub_refreshes_limited_ = 0;
+    sub_refreshes_ = sub_refreshes_limited_ = occupancy_refused_ = 0;
+    for (size_t c = 0; c < 5; c++) occupancy_[c] = -1;
     for (size_t i = 0; i < MaxPeers; i++) reset_peer(peers_[i]);
     dedup_n_ = 0;
     dedup_at_ = 0;
@@ -146,6 +155,19 @@ class Relay {
     const bool has = counters_.last(ch->tag, who, &last);
     if (has && m.spurt < last) return false;
     if (has && m.spurt == last) return true;
+    const int32_t occ = occupancy_for(ch->tag, leg);
+    if (occ > s_.occupancy_max_permille) {
+      // Admission by measured occupancy (choice 34): refused at once, no holder.
+      occupancy_refused_++;
+      Busy b;
+      memcpy(b.channel_tag, ch->tag, TAG_LEN);
+      memcpy(b.talker_tag, m.talker_tag, TAG_LEN);
+      b.spurt = m.spurt;
+      b.reason = BusyReason::RateLimited;
+      b.has_holder = false;
+      send_msg(out, 'c', leg, b);
+      return false;
+    }
     if (now - admitted_[leg][0] < 1000) {
       const SpurtRec* h = ch->floor.holder();
       if (h) out.send('c', leg, h->blob, h->blob_len);
@@ -252,6 +274,17 @@ class Relay {
   // those the refresh's rate limit left unanswered (v1.6, choice 32).
   uint32_t sub_refreshes() const { return sub_refreshes_; }
   uint32_t sub_refreshes_limited() const { return sub_refreshes_limited_; }
+  // New claims refused by measured occupancy (choice 34).
+  uint32_t occupancy_refused() const { return occupancy_refused_; }
+
+  // The measured channel occupancy of a carrier, per mille, from its driver (v1.6,
+  // choice 34). Negative clears it (no input: admit); above 1000 counts as 1000. A new
+  // claim is refused when a carrier it would use reads above occupancy_max_permille.
+  void set_occupancy(Carrier c, int32_t permille) {
+    const size_t k = size_t(c);
+    if (k < 1 || k > 4) return;
+    occupancy_[k] = permille < 0 ? -1 : (permille > 1000 ? 1000 : permille);
+  }
 
   // For tests and hosts: the floor of a channel, or null.
   Floor* floor_of(const uint8_t tag[TAG_LEN]) {
@@ -787,6 +820,18 @@ class Relay {
     }
   }
 
+  // The highest measured occupancy of the carriers a new claim on `tag` from `leg` would
+  // use: the claimer's leg's and every voice leg's on the channel; -1 with no input.
+  int32_t occupancy_for(const uint8_t tag[TAG_LEN], size_t leg) const {
+    int32_t best = -1;
+    for (size_t i = 0; i < lim_.legs; i++) {
+      if (!legs_[i].used || (i != leg && !leg_entry(i, tag, true))) continue;
+      const int32_t v = occupancy_[size_t(legs_[i].carrier)];
+      if (v > best) best = v;
+    }
+    return best;
+  }
+
   // Whether two deduplicated SUB lists hold the same (channel, member tag, mode)
   // entries, in any order; the carrier is not compared (choice 32).
   static bool same_entries(const SubEntry* a, size_t na, const SubEntry* b, size_t nb) {
@@ -1103,6 +1148,8 @@ class Relay {
   int64_t paired_at_[MaxLegs];
   uint32_t sub_refreshes_ = 0;
   uint32_t sub_refreshes_limited_ = 0;
+  uint32_t occupancy_refused_ = 0;
+  int32_t occupancy_[5];  // per carrier code (1-4), per mille; -1: no input (choice 34)
   PeerSlot peers_[MaxPeers];
   uint8_t dedup_[MaxDedup][DEDUP_KEY_LEN];
   size_t dedup_n_ = 0;

@@ -145,10 +145,13 @@ v1.5 did, and every v1.5 scenario in the fixtures runs on the defaults.
 | relay | `frame_max_age_ms` | 500 | 1..60000 |
 | relay | `claim_max_age_ms` | 1200 | 1..60000 |
 | relay | `sub_refresh_min_ms` | 250 | 0..60000 |
+| relay | `occupancy_max_permille` | 1000 | 0..1000 |
 
 `sub_refresh_min_ms` is the late-entry refresh's rate limit per leg
 (section 5.4, SUB; choice 32); 0 sends a refresh on every unchanged SUB that
-finds a live spurt.
+finds a live spurt. `occupancy_max_permille` is the admission threshold
+(section 5.3; choice 34); at 1000 nothing can read above it, so a relay
+refuses nothing until a deployment sets it from measurements.
 
 **Two couplings.** The remote hold is the time a relay lets a better remote
 claim with no evidence hold back its own clients' claims (choice 1). Two
@@ -431,6 +434,7 @@ limit is ignored.
 | `leg_down(now, leg)` | the slot or BLE peer was released |
 | `peer_up(now, index, rtt)`, `peer_rtt(now, index, rtt)`, `peer_down(now, index)` | a peer relay found, its measured RTT, gone |
 | `tick(now, stall_p99)` | once per pass, with the relay's measured stall p99 |
+| `set_occupancy(carrier, permille)` | a carrier's measured channel occupancy, 0-1000 per mille, from its driver; none (C++: negative) clears it (v1.6, choice 34) |
 
 Outputs: **send** (`c<leg>` or `p<index>`, bytes) and **note** (channel tag,
 floor action). Notes come first for each floor action, then the sends it
@@ -442,7 +446,14 @@ A copy received more than `CLAIM_MAX_AGE_MS` (1200 ms) before now (the host
 passes `rx`, when its leg received it) is refused silently, and counts for
 nothing below (v1.4, choice 30). Decode the CLAIM structurally; not a CLAIM, or no such channel: refuse. With
 the counter for (channel, who of its key): `spurt < last` is refused silently;
-`spurt == last` is a retry and passes uncounted. Otherwise, if the older of
+`spurt == last` is a retry and passes uncounted. **Occupancy** (v1.6, choice
+34): otherwise, take the highest measured occupancy among the carriers the
+claim would use, the claimer's leg's and every voice leg's on the channel
+(`set_occupancy`; a value above 1000 counts as 1000). If any has an input and
+the highest is above `occupancy_max_permille`, refuse at once with BUSY
+`rate_limited` and **no holder** to the leg, send no holder's CLAIM, count it
+(`occupancy_refused`), and do not charge the leg's budget below. With no
+input on any of them, admit as before. Otherwise, if the older of
 **the leg's** two last admission times is less than 1000 ms ago, refuse with
 the holder's CLAIM (if any) then BUSY `rate_limited` (holder optional) to the
 leg; else record the admission and pass. The budget is per leg, not per
@@ -664,7 +675,9 @@ recorded as one cross-check line each (`floor_settings/<name>`,
 a talk limit, then steps whose `expect` is `admit ok|no` (for an admit) and
 every action line: `send c<leg>|p<index> <hex>` and
 `note <channel tag hex> <action line>`. A `counts` step reads the relay's
-counters, `counts sub_refreshes=<n> sub_refreshes_limited=<n>` (v1.6). A
+counters, `counts sub_refreshes=<n> sub_refreshes_limited=<n>
+occupancy_refused=<n>` (v1.6); an `occupancy` step passes `set_occupancy`
+(`permille` null clears it) and gives nothing. A
 floor `needs_refresh` step gives `refresh yes|no` (5.7) before its `holder`
 line. Scenarios named `sim_R0` to `sim_R2`
 are every call the simulator's fixture run made into each of its three relays,
@@ -1186,6 +1199,29 @@ rule open or a rule failed the gate, v1 chose:
     run's settle cap and heartbeat. **Cost:** none at the defaults; in C++,
     each floor keeps a copy of its settings (40 B), about 1.3 KB in
     `Relay<>`.
+
+34. **Admission by measured occupancy** (v1.6). The talk-path contract's C7: a
+    floor request is admitted only if the carrier's measured occupancy leaves
+    room for the stream, and refused at once otherwise; a declared bitrate is
+    never used. A relay now takes each carrier's measured occupancy from its
+    driver (`set_occupancy`, per mille) and refuses a new claim when a carrier
+    it would use reads above `occupancy_max_permille` (5.3). **Which carriers:**
+    the claimer's leg's (its frames come in on it) and every voice leg's on
+    the channel (the frames go out on them); watch legs get no frames and peer
+    links have no carrier in the core, so neither counts. **The refusal** is
+    BUSY `rate_limited` with no holder: a v0.6.0 phone already ends its claim
+    at once on that, where a new reason would be refused and retried as "no
+    relay". No holder's CLAIM goes with it, since the refusal is not about a
+    holder. **Where:** in admission, after the stale and retry checks and
+    before the leg's rate budget, so a retry of a claim already admitted still
+    passes (refusing it could end a spurt already granted), and a refusal
+    spends none of the leg's budget. **Default: no input, admit**, and the
+    threshold defaults to 1000, which nothing reads above: the contract sets
+    the value from measurements (its section 8), and this release does not
+    guess one. **Not exempt:** Emergency claims are refused like any other;
+    whether they should pass a full carrier is left to the contract. A
+    phone-hosted relay has no occupancy source and stays at no input. **Cost:**
+    in C++, 20 B and a counter.
 
 ## 9. Not in v1
 

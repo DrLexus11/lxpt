@@ -34,6 +34,10 @@ TALKING_EVERY_MS = 2000
 FRAME_MAX_AGE_MS = 500
 CLAIM_MAX_AGE_MS = 1200  # a client's CLAIM older than this when processed is dropped (v1.4, choice 30)
 SUB_REFRESH_MIN_MS = 250  # a leg's unchanged SUB re-sends live spurts at most this often (v1.6, choice 32)
+# Admission by measured occupancy (v1.6, choice 34): a new claim is refused when a
+# carrier it would use is busier than this, per mille. 1000 refuses nothing: the
+# threshold is the deployment's, set from measurements.
+OCCUPANCY_MAX_PERMILLE = 1000
 # Lateness by media time (floor-v1.md section 5): a live spurt's frame more than
 # LATE_MS behind its schedule is a backlog and is never forwarded. The floor keeps
 # the schedule (floor.keep_schedule, with the re-anchor) for relays and phones
@@ -51,15 +55,18 @@ class RelaySettings:
     floors run with. Checked when built: an invalid set raises SettingsError,
     in one line (spec/floor-v1.md section 3.1)."""
 
-    __slots__ = ("floor", "talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms")
+    __slots__ = ("floor", "talking_every_ms", "frame_max_age_ms", "claim_max_age_ms", "sub_refresh_min_ms",
+                 "occupancy_max_permille")
 
     def __init__(self, floor=None, talking_every_ms=TALKING_EVERY_MS, frame_max_age_ms=FRAME_MAX_AGE_MS,
-                 claim_max_age_ms=CLAIM_MAX_AGE_MS, sub_refresh_min_ms=SUB_REFRESH_MIN_MS):
+                 claim_max_age_ms=CLAIM_MAX_AGE_MS, sub_refresh_min_ms=SUB_REFRESH_MIN_MS,
+                 occupancy_max_permille=OCCUPANCY_MAX_PERMILLE):
         self.floor = floor if floor is not None else FloorSettings()
         self.talking_every_ms = talking_every_ms
         self.frame_max_age_ms = frame_max_age_ms
         self.claim_max_age_ms = claim_max_age_ms
         self.sub_refresh_min_ms = sub_refresh_min_ms
+        self.occupancy_max_permille = occupancy_max_permille
         self.check()
 
     def check(self):
@@ -67,7 +74,8 @@ class RelaySettings:
         _need(isinstance(self.floor, FloorSettings), "range", "lxpt relay settings: floor must be a FloorSettings")
         self.floor.check()
         for name, lo, hi in (("talking_every_ms", 1, 60000), ("frame_max_age_ms", 1, 60000),
-                             ("claim_max_age_ms", 1, 60000), ("sub_refresh_min_ms", 0, 60000)):
+                             ("claim_max_age_ms", 1, 60000), ("sub_refresh_min_ms", 0, 60000),
+                             ("occupancy_max_permille", 0, 1000)):
             v = getattr(self, name)
             _need(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi, "range",
                   "lxpt relay settings: %s is %r, must be %d..%d" % (name, v, lo, hi))
@@ -143,6 +151,9 @@ class Relay:
         # Counters a host reads (C11): unchanged SUBs answered and refused by the limit.
         self.sub_refreshes = 0
         self.sub_refreshes_limited = 0
+        # Measured occupancy per carrier, per mille (choice 34); a carrier absent has no input.
+        self.occupancy = {}
+        self.occupancy_refused = 0
         self.peers = [_Peer() for _ in range(self.limits.peers)]
         self.channels = {}
         self.counters = Counters(self.limits.talkers)
@@ -398,6 +409,14 @@ class Relay:
             return False
         if last is not None and m["spurt"] == last:
             return True
+        occ = self._occupancy_for(ch.tag, leg)
+        if occ is not None and occ > self.s.occupancy_max_permille:
+            # Admission by measured occupancy (choice 34): refused at once, no holder.
+            self.occupancy_refused += 1
+            self._send("c", leg, wire.encode({
+                "type": "busy", "channel_tag": ch.tag, "talker_tag": m["talker_tag"], "spurt": m["spurt"],
+                "reason": "rate_limited", "holder": None}))
+            return False
         adm = self.admitted[leg]
         if now - adm[0] < 1000:
             holder = ch.floor.holder()
@@ -424,7 +443,30 @@ class Relay:
 
     def counts(self):
         """The relay's counters, (name, value) in a fixed order."""
-        return [("sub_refreshes", self.sub_refreshes), ("sub_refreshes_limited", self.sub_refreshes_limited)]
+        return [("sub_refreshes", self.sub_refreshes), ("sub_refreshes_limited", self.sub_refreshes_limited),
+                ("occupancy_refused", self.occupancy_refused)]
+
+    def set_occupancy(self, carrier, permille):
+        """The measured channel occupancy of a carrier ("ip", "ble", "gfsk",
+        "halow"), per mille, from its driver (v1.6, choice 34). None or a negative
+        value clears it (no input: admit); above 1000 counts as 1000. A new claim
+        is refused when a carrier it would use reads above occupancy_max_permille."""
+        if carrier not in wire.CARRIER_CODES:
+            raise ValueError("lxpt relay: unknown carrier %r" % (carrier,))
+        if permille is None or permille < 0:
+            self.occupancy.pop(carrier, None)
+        else:
+            self.occupancy[carrier] = min(int(permille), 1000)
+
+    def _occupancy_for(self, tag, leg):
+        """The highest measured occupancy of the carriers a new claim on tag from
+        leg would use: the claimer's leg's and every voice leg's on the channel.
+        None when none of them has an input."""
+        carriers = {i_leg.carrier for _, i_leg, _, _ in self._legs_on(tag, True)}
+        if self.legs[leg] is not None:
+            carriers.add(self.legs[leg].carrier)
+        vals = [self.occupancy[c] for c in carriers if c in self.occupancy]
+        return max(vals) if vals else None
 
     def leg_down(self, now, leg):
         """The TCP slot or BLE peer was released: its subscription goes at once."""

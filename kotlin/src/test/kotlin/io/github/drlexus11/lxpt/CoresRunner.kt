@@ -53,7 +53,7 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
         fun l(k: String, dflt: Long) = if (d.has(k)) d[k].long() else dflt
         return RelaySettings(floorSettingsOf(d), l("talking_every_ms", x.talkingEveryMs),
             l("frame_max_age_ms", x.frameMaxAgeMs), l("claim_max_age_ms", x.claimMaxAgeMs),
-            l("sub_refresh_min_ms", x.subRefreshMinMs))
+            l("sub_refresh_min_ms", x.subRefreshMinMs), l("occupancy_max_permille", x.occupancyMaxPermille.toLong()).toInt())
     }
 
     private fun settingsChecks(fixture: Any?, kind: String) {
@@ -128,7 +128,13 @@ class CoresRunner(private val floorFixture: File, private val relayFixture: File
             "peer_up" -> r.peerUp(at, e["index"].int(), if (e.has("rtt_ms")) e["rtt_ms"].long() else 0)
             "peer_rtt" -> r.peerRtt(at, e["index"].int(), e["rtt_ms"].long())
             "peer_down" -> r.peerDown(at, e["index"].int())
-            "counts" -> return listOf("counts sub_refreshes=${r.subRefreshes} sub_refreshes_limited=${r.subRefreshesLimited}")
+            "counts" -> return listOf("counts sub_refreshes=${r.subRefreshes} sub_refreshes_limited=${r.subRefreshesLimited} " +
+                "occupancy_refused=${r.occupancyRefused}")
+            "occupancy" -> {
+                val c = Carrier.entries.first { it.wireName == e["carrier"].str() }
+                r.setOccupancy(c, if (e.has("permille") && e["permille"] != null) e["permille"].long().toInt() else null)
+                emptyList()
+            }
             else -> throw IllegalArgumentException("unknown step $d")
         }
         return acts.map { it.line() }
