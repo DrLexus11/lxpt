@@ -166,12 +166,15 @@ v1.5 did, and every v1.5 scenario in the fixtures runs on the defaults.
 | relay | `claim_max_age_ms` | 1200 | 1..60000 |
 | relay | `sub_refresh_min_ms` | 250 | 0..60000 |
 | relay | `occupancy_max_permille` | 1000 | 0..1000 |
+| relay | `sub_refresh_spurt_max` | 0 | 0..255 |
 
 `sub_refresh_min_ms` is the late-entry refresh's rate limit per leg
 (section 5.4, SUB; choice 32); 0 sends a refresh on every unchanged SUB that
 finds a live spurt. `occupancy_max_permille` is the admission threshold
 (section 5.3; choice 34); at 1000 nothing can read above it, so a relay
 refuses nothing until a deployment sets it from measurements.
+`sub_refresh_spurt_max` caps the refreshes one leg gets for one spurt
+(section 5.4, SUB; choice 35); 0 sets no cap.
 
 **Two couplings.** The remote hold is the time a relay lets a better remote
 claim with no evidence hold back its own clients' claims (choice 1). Two
@@ -511,6 +514,13 @@ dropped; from one that is, anything at all refreshes its `last_heard`.
   that finds nothing live sends nothing and starts no wait. `leg_down` and the
   lease's end clear the clock. The relay counts refreshes sent
   (`sub_refreshes`) and those the limit held back (`sub_refreshes_limited`).
+  **Per-spurt cap** (v1.7, choice 35): with `sub_refresh_spurt_max` n > 0, a
+  leg gets a spurt's pairs by refresh at most n times; a spurt at its cap is
+  left out of the leg's refreshes until it ends, and the others still go.
+  A late joiner's pairs do not count. The count is per leg and spurt, and
+  goes when the spurt is no longer live, with the leg (`leg_down`) or with
+  the lease. Pairs held back by the cap are counted
+  (`sub_refreshes_capped`), outside the v1.6 counters line.
 - **PEER** (peer only): replaces the summary; the first entry per channel tag,
   each only if its channel exists or can be created; members kept sorted and
   distinct. For every channel newly listed, the CLAIM and a TALKING of each
@@ -1250,6 +1260,24 @@ rule open or a rule failed the gate, v1 chose:
     phone-hosted relay has no occupancy source and stays at no input. **Cost:**
     in C++, the occupancy per carrier and a counter, `sizeof(Relay<>)` 72,608
     to 72,640 B.
+
+35. **A per-spurt cap on refreshes** (v1.7). Choice 32 answers every unchanged
+    SUB that finds a live spurt, held only by `sub_refresh_min_ms` per leg, so a
+    phone's routine lease renewals and heartbeats re-send a live spurt's CLAIM
+    and TALKING again and again while the spurt lasts. On a carrier where one
+    pair costs a large share of the airtime (a LoRa talk lane: about 490 B a
+    pair against Codec2 frames of tens of bytes), those re-sends compete with
+    the spurt's own frames. One refresh is enough to repair a listener that
+    lost the start; a second helps only if the first was lost too. A relay now
+    takes `sub_refresh_spurt_max` (section 3.1): with n > 0, a leg gets each
+    spurt's pairs by refresh at most n times (5.4, SUB). **Default 0, no cap**,
+    so v1.6 behaviour and every fixture are unchanged; a deployment sets it
+    per carrier from measurements. **No wire change.** **Kept apart:** the
+    late joiner's pairs (a changed list) are not counted, since they are the
+    joiner's first copy. **Measured:** _pending: the LoRa lane A/B on two
+    RADs, 2026-12-08 (cap 1 against refresh on and off)._ **Cost:** in
+    Python, a small table per leg; Kotlin and C++ follow if the measurement
+    supports it.
 
 ## 9. Not in v1
 
