@@ -274,21 +274,25 @@ first.
   forwards the ciphertext unread, so relays need no change and no setting.
 
 **Receiver rule.** Per spurt the receiver keeps `next`, the seq after the last
-one it played (0 at the spurt's start). On a FRAME the floor passes for play
-(lateness and resume are the floor's, floor-v1.md section 4.2):
+one it played. It has none until it plays its first FRAME of the spurt: that
+FRAME, whatever its seq (a late joiner's or a refreshed listener's first
+playable FRAME may be seq 57), gets only its own half decoded, and sets
+`next`. Its carried previous half is not decoded: that FRAME arrived before
+the listener could play, and a FRAME is never played late (floor-v1.md
+section 5.7). After that, on a FRAME the floor passes for play (lateness and
+resume are the floor's, floor-v1.md section 4.2):
 
 1. `seq < next`: a duplicate or overtaken copy. Neither half is played; a
    frame is never played twice.
 2. `seq == next`: decode this FRAME's own half.
 3. `seq == next + 1`, a gap of exactly one: decode the carried previous half
-   first (it is FRAME `next`), then this FRAME's own half. This also covers a
-   spurt whose seq 0 was lost and whose seq 1 arrives first.
+   first (it is FRAME `next`), then this FRAME's own half.
 4. `seq > next + 1`: the gap is concealed as without redundancy, then this
    FRAME's own half is decoded. The previous half recovers only the last
    missing FRAME; decoding it after the concealment is allowed, not required.
 
-Then `next = seq + 1`. Seq 0's zero half is never decoded, since seq 0 is
-never `next + 1`. The repair comes one FRAME late, with the FRAME after the
+Then `next = seq + 1`. Seq 0's zero half is never decoded: seq 0 is either
+the first FRAME played or before every `next`. The repair comes one FRAME late, with the FRAME after the
 lost one, so a listener that wants it holds one FRAME more before playing
 (a 2-FRAME prebuffer); one that plays on arrival conceals the loss instead.
 

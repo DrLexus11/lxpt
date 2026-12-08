@@ -1014,7 +1014,8 @@ def relay_scenarios():
     sc("settings_relay_timers", "a relay's settle cap (100 ms), heartbeat (1 s), frame age bound (200 ms) and "
        "CLAIM age bound (600 ms) are settings: granted 100 ms after the claim though the peer's round trip is "
        "250 ms, heartbeats every second, a frame 201 ms old not forwarded and one 200 ms old forwarded, a CLAIM "
-       "received 601 ms before it is processed refused and one 600 ms old taken (v1.6, choice 33)", subs + [
+       "received 601 ms before admission refused and one 600 ms old admitted and taken (v1.6, choice 33; the "
+       "same bound on receipt is settings_claim_age_on_receipt)", subs + [
         (0, {"do": "peer_up", "index": 0, "rtt_ms": 250}), (0, T()),
         (5, P(0, m_peer("north", [("ops", False, ["farid"])])))] + claim_steps(10, 0, m_claim("ayse", 1)) + [
         (109, T()), (110, T()), (200, C(0, m_frame("ayse", 1, 3))), (500, C(0, m_frame("ayse", 1, 8), rx=299)),
@@ -1022,6 +1023,35 @@ def relay_scenarios():
         (3000, C(0, m_release("ayse", 1))), (3100, A(1, m_claim("deniz", 1), rx=2499)),
         (3100, A(1, m_claim("deniz", 1), rx=2500)), (3100, C(1, m_claim("deniz", 1), rx=2500)), (3200, T())],
        settings={"settle_cap_ms": 100, "talking_every_ms": 1000, "frame_max_age_ms": 200, "claim_max_age_ms": 600})
+    sc("settings_claim_age_on_receipt", "the CLAIM age bound is a setting on receipt too, not only at admission: "
+       "a client's CLAIM handed in 601 ms after it was received is dropped and one 600 ms old is taken, against "
+       "a bound of 600 ms (v1.6, choice 33)", subs + [
+        (100, A(1, m_claim("deniz", 1))), (701, C(1, m_claim("deniz", 1), rx=100)),
+        (800, C(1, m_claim("deniz", 1), rx=200)), (800, T())], settings={"claim_max_age_ms": 600})
+    sc("settings_relay_evidence_age", "the frame age bound (200 ms here) is a setting for a remote spurt's "
+       "evidence too: a FRAME and a TALKING 201 ms old do not make a pending spurt live, a FRAME 200 ms old does; "
+       "the live action then starts the heartbeat at the setting (1 s: once a fresh TALKING gives the profile, "
+       "none 999 ms after the live action, one at 1000 ms) (v1.6, "
+       "choice 33)", subs + [
+        (0, {"do": "peer_up", "index": 0, "rtt_ms": 20}), (0, T()),
+        (5, P(0, m_peer("north", [("ops", False, ["farid"])]))),
+        (100, P(0, m_claim("farid", 3))), (1000, P(0, m_frame("farid", 3, 0), rx=799)),
+        (1000, P(0, m_talking("farid", 3), rx=799)), (1000, T()), (1001, P(0, m_frame("farid", 3, 1), rx=801)),
+        (1100, P(0, m_talking("farid", 3))), (1100, T()), (2000, T()), (2001, T())],
+       settings={"frame_max_age_ms": 200, "talking_every_ms": 1000})
+    sc("settings_sub_refresh_min", "the refresh's rate limit is a setting: at 100 ms an unchanged SUB 99 ms after "
+       "a refresh is held back, one 100 ms after is answered (v1.6, choices 32 and 33)", live + [
+        (100, C(1, m_sub([("deniz", "ops", "voice")]))), (199, C(1, m_sub([("deniz", "ops", "voice")]))),
+        (200, C(1, m_sub([("deniz", "ops", "voice")]))), (200, counts)], settings={"sub_refresh_min_ms": 100})
+    sc("refresh_skips_an_unknown_profile", "a live spurt whose profile is still 0 (a remote spurt made live by a "
+       "FRAME before any TALKING) is not refreshed, as a late joiner gets none of it; once a TALKING gives the "
+       "profile, an unchanged SUB gets its CLAIM and TALKING (v1.6, choice 32)", subs + [
+        (0, {"do": "peer_up", "index": 0, "rtt_ms": 20}), (0, T()),
+        (5, P(0, m_peer("north", [("ops", False, ["farid"])]))),
+        (100, P(0, m_claim("farid", 3))), (200, P(0, m_frame("farid", 3, 0))), (200, T()),
+        (300, C(1, m_sub([("deniz", "ops", "voice")]))), (300, counts),
+        (400, P(0, m_talking("farid", 3))), (400, T()),
+        (700, C(1, m_sub([("deniz", "ops", "voice")]))), (700, counts)])
     sc("settings_relay_late_ms", "a relay's lateness bound is a setting: at 400 ms a live spurt's frame 401 ms "
        "behind its schedule is not forwarded, one 400 ms behind is (v1.6, choice 33)", subs
         + claim_steps(10, 0, m_claim("ayse", 1)) + [
@@ -1032,13 +1062,23 @@ def relay_scenarios():
     occ = lambda carrier, permille: {"do": "occupancy", "carrier": carrier, "permille": permille}  # noqa: E731
     ble1 = (0, C(1, m_sub([("deniz", "ops", "voice")], "ble")))
     sc("occupancy_refused_above_threshold", "a new claim is refused at once with BUSY rate_limited and no holder "
-       "when a carrier it would use (the claimer's leg's, or a voice leg's on the channel) reads above the "
-       "threshold, 701 against 700 here (the host hands a refused claim in no further); counted, not charged to "
+       "when a carrier it would use reads above the threshold: here a voice leg's on the channel (the listener's "
+       "BLE), 701 against 700 (the host hands a refused claim in no further); counted, not charged to "
        "the leg's rate budget, and no holder's CLAIM "
        "even while a spurt is live (v1.6, choice 34)", subs + [ble1, (5, occ("ble", 701))]
         + [(10, A(0, m_claim("ayse", 1))), (10, counts), (20, occ("ble", 650))]
         + claim_steps(30, 0, m_claim("ayse", 1)) + [(30, T()), (40, occ("ble", 900)),
         (50, A(1, m_claim("deniz", 1))), (50, counts)],
+       settings={"occupancy_max_permille": 700})
+    gf2 = (0, C(2, m_sub([("emre", "ops", "watch"), ("emre", "medic", "voice")], "gfsk")))
+    sc("occupancy_watch_leg_not_counted", "a watch leg's carrier is not one a claim would use (watch legs get no "
+       "frames): a busy GFSK carrier with only a watch leg on the channel admits the claim (v1.6, choice 34)",
+       subs + [gf2, (5, occ("gfsk", 900))] + claim_steps(10, 0, m_claim("ayse", 1)) + [(10, T()), (10, counts)],
+       settings={"occupancy_max_permille": 700})
+    sc("occupancy_claimer_off_voice", "the claimer's own leg's carrier counts even when that leg is not subscribed "
+       "to the channel as voice: a claimer watching the channel on a busy GFSK carrier is refused, though every "
+       "voice leg on the channel is on an idle carrier (v1.6, choice 34)",
+       subs + [gf2, (5, occ("gfsk", 900)), (10, A(2, m_claim("emre", 1))), (10, counts)],
        settings={"occupancy_max_permille": 700})
     sc("occupancy_admitted_at_or_below", "a claim is admitted with its carriers at the threshold (700), with a "
        "busy carrier no leg on the channel uses, and as a retry of a spurt already admitted whatever the "

@@ -6804,7 +6804,7 @@
   },
   {
    "name": "settings_relay_timers",
-   "note": "a relay's settle cap (100 ms), heartbeat (1 s), frame age bound (200 ms) and CLAIM age bound (600 ms) are settings: granted 100 ms after the claim though the peer's round trip is 250 ms, heartbeats every second, a frame 201 ms old not forwarded and one 200 ms old forwarded, a CLAIM received 601 ms before it is processed refused and one 600 ms old taken (v1.6, choice 33)",
+   "note": "a relay's settle cap (100 ms), heartbeat (1 s), frame age bound (200 ms) and CLAIM age bound (600 ms) are settings: granted 100 ms after the claim though the peer's round trip is 250 ms, heartbeats every second, a frame 201 ms old not forwarded and one 200 ms old forwarded, a CLAIM received 601 ms before admission refused and one 600 ms old admitted and taken (v1.6, choice 33; the same bound on receipt is settings_claim_age_on_receipt)",
    "relay_hash": "eabc70342a26f6421137652712c4cff2",
    "limits": {
     "channels": 32,
@@ -7032,6 +7032,491 @@
    }
   },
   {
+   "name": "settings_claim_age_on_receipt",
+   "note": "the CLAIM age bound is a setting on receipt too, not only at admission: a client's CLAIM handed in 601 ms after it was received is dropped and one 600 ms old is taken, against a bound of 600 ms (v1.6, choice 33)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "admit",
+     "leg": 1,
+     "hex": "010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 100,
+     "expect": [
+      "admit ok"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "rx": 100,
+     "at": 701,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "rx": 200,
+     "at": 800,
+     "expect": [
+      "note 25b82b0a pending cd895378822e30654000e1b547837345/1",
+      "send c0 010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 800,
+     "expect": [
+      "note 25b82b0a grant cd895378822e30654000e1b547837345/1",
+      "send c1 010325b82b0af3244ff500000001501e0184e46f3f",
+      "send c0 010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c0 010725b82b0af3244ff5000000010400501e",
+      "send c2 010225b82b0af3244ff50000000100000001f0217d8aaf8a6603bf3ee83b06699d2c04000000000029404fe0df32b267d7d5efdc9cbddb6bb3ada64470fd05863955d1193436620b2e9a189af4238f622d0c85b7935c0bce63e04b7d7022570f36437992ff8e7f0d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0af3244ff5000000010400501e"
+     ]
+    }
+   ],
+   "settings": {
+    "claim_max_age_ms": 600
+   }
+  },
+  {
+   "name": "settings_relay_evidence_age",
+   "note": "the frame age bound (200 ms here) is a setting for a remote spurt's evidence too: a FRAME and a TALKING 201 ms old do not make a pending spurt live, a FRAME 200 ms old does; the live action then starts the heartbeat at the setting (1 s: once a fresh TALKING gives the profile, none 999 ms after the live action, one at 1000 ms) (v1.6, choice 33)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "peer_up",
+     "index": 0,
+     "rtt_ms": 20,
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 0,
+     "expect": [
+      "send p0 0109eabc70342a26f6421137652712c4cff200000225b82b0a000284e46f3ff3244ff58ada16200001d1cfbb2b"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "01091ac0c847508d62eaa930c250d2118e2500280125b82b0a0001a1e4e8e3",
+     "at": 5,
+     "expect": []
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 100,
+     "expect": [
+      "note 25b82b0a pending 9573f6f06abc438219444cd41d105f9d/3",
+      "send c0 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010125b82b0aa1e4e8e3000000030000000000000000b917d5f40b6d0e1b",
+     "rx": 799,
+     "at": 1000,
+     "expect": []
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010725b82b0aa1e4e8e3000000030400501e",
+     "rx": 799,
+     "at": 1000,
+     "expect": []
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 1000,
+     "expect": []
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010125b82b0aa1e4e8e30000000300010101010101010bf2a8200bbddb10",
+     "rx": 801,
+     "at": 1001,
+     "expect": [
+      "note 25b82b0a live 9573f6f06abc438219444cd41d105f9d/3",
+      "send c0 010125b82b0aa1e4e8e30000000300010101010101010bf2a8200bbddb10",
+      "send c1 010125b82b0aa1e4e8e30000000300010101010101010bf2a8200bbddb10"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010725b82b0aa1e4e8e3000000030400501e",
+     "at": 1100,
+     "expect": [
+      "send c0 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c0 010725b82b0aa1e4e8e3000000030400501e",
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0aa1e4e8e3000000030400501e",
+      "send c2 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0aa1e4e8e3000000030400501e"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 1100,
+     "expect": []
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 2000,
+     "expect": []
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 2001,
+     "expect": [
+      "send c0 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c0 010725b82b0aa1e4e8e3000000030400501e",
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0aa1e4e8e3000000030400501e",
+      "send c2 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0aa1e4e8e3000000030400501e"
+     ]
+    }
+   ],
+   "settings": {
+    "frame_max_age_ms": 200,
+    "talking_every_ms": 1000
+   }
+  },
+  {
+   "name": "settings_sub_refresh_min",
+   "note": "the refresh's rate limit is a setting: at 100 ms an unchanged SUB 99 ms after a refresh is held back, one 100 ms after is answered (v1.6, choices 32 and 33)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "admit",
+     "leg": 0,
+     "hex": "010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 10,
+     "expect": [
+      "admit ok"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 10,
+     "expect": [
+      "note 25b82b0a pending 07ca745cc0b95e8d669eeef84484943b/1",
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 10,
+     "expect": [
+      "note 25b82b0a grant 07ca745cc0b95e8d669eeef84484943b/1",
+      "send c0 010325b82b0a84e46f3f00000001501e01f3244ff5",
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0a84e46f3f000000010400501e",
+      "send c2 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0a84e46f3f000000010400501e"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "010125b82b0a84e46f3f0000000100000000000000003a30585f86bea129",
+     "at": 60,
+     "expect": [
+      "send c1 010125b82b0a84e46f3f0000000100000000000000003a30585f86bea129"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 100,
+     "expect": [
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0a84e46f3f000000010400501e"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 199,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 200,
+     "expect": [
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0a84e46f3f000000010400501e"
+     ]
+    },
+    {
+     "do": "counts",
+     "at": 200,
+     "expect": [
+      "counts sub_refreshes=2 sub_refreshes_limited=1 occupancy_refused=0"
+     ]
+    }
+   ],
+   "settings": {
+    "sub_refresh_min_ms": 100
+   }
+  },
+  {
+   "name": "refresh_skips_an_unknown_profile",
+   "note": "a live spurt whose profile is still 0 (a remote spurt made live by a FRAME before any TALKING) is not refreshed, as a late joiner gets none of it; once a TALKING gives the profile, an unchanged SUB gets its CLAIM and TALKING (v1.6, choice 32)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "peer_up",
+     "index": 0,
+     "rtt_ms": 20,
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 0,
+     "expect": [
+      "send p0 0109eabc70342a26f6421137652712c4cff200000225b82b0a000284e46f3ff3244ff58ada16200001d1cfbb2b"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "01091ac0c847508d62eaa930c250d2118e2500280125b82b0a0001a1e4e8e3",
+     "at": 5,
+     "expect": []
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 100,
+     "expect": [
+      "note 25b82b0a pending 9573f6f06abc438219444cd41d105f9d/3",
+      "send c0 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010125b82b0aa1e4e8e3000000030000000000000000b917d5f40b6d0e1b",
+     "at": 200,
+     "expect": [
+      "note 25b82b0a live 9573f6f06abc438219444cd41d105f9d/3",
+      "send c0 010125b82b0aa1e4e8e3000000030000000000000000b917d5f40b6d0e1b",
+      "send c1 010125b82b0aa1e4e8e3000000030000000000000000b917d5f40b6d0e1b"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 200,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 300,
+     "expect": []
+    },
+    {
+     "do": "counts",
+     "at": 300,
+     "expect": [
+      "counts sub_refreshes=0 sub_refreshes_limited=0 occupancy_refused=0"
+     ]
+    },
+    {
+     "do": "peer",
+     "index": 0,
+     "hex": "010725b82b0aa1e4e8e3000000030400501e",
+     "at": 400,
+     "expect": [
+      "send c0 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c0 010725b82b0aa1e4e8e3000000030400501e",
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0aa1e4e8e3000000030400501e",
+      "send c2 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0aa1e4e8e3000000030400501e"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 400,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 700,
+     "expect": [
+      "send c1 010225b82b0aa1e4e8e3000000030000000144e19757db257dda0617b334210c6e820400000000002225f6c715fa9dadca7b2731a94e5039370edc71969245db9d7557eb78956ef068913616e69d3b3bc6b629316aa2745b92bc63f6fbc9f24c9d329f7a80af9f0c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0aa1e4e8e3000000030400501e"
+     ]
+    },
+    {
+     "do": "counts",
+     "at": 700,
+     "expect": [
+      "counts sub_refreshes=1 sub_refreshes_limited=0 occupancy_refused=0"
+     ]
+    }
+   ]
+  },
+  {
    "name": "settings_relay_late_ms",
    "note": "a relay's lateness bound is a setting: at 400 ms a live spurt's frame 401 ms behind its schedule is not forwarded, one 400 ms behind is (v1.6, choice 33)",
    "relay_hash": "eabc70342a26f6421137652712c4cff2",
@@ -7140,7 +7625,7 @@
   },
   {
    "name": "occupancy_refused_above_threshold",
-   "note": "a new claim is refused at once with BUSY rate_limited and no holder when a carrier it would use (the claimer's leg's, or a voice leg's on the channel) reads above the threshold, 701 against 700 here (the host hands a refused claim in no further); counted, not charged to the leg's rate budget, and no holder's CLAIM even while a spurt is live (v1.6, choice 34)",
+   "note": "a new claim is refused at once with BUSY rate_limited and no holder when a carrier it would use reads above the threshold: here a voice leg's on the channel (the listener's BLE), 701 against 700 (the host hands a refused claim in no further); counted, not charged to the leg's rate budget, and no holder's CLAIM even while a spurt is live (v1.6, choice 34)",
    "relay_hash": "eabc70342a26f6421137652712c4cff2",
    "limits": {
     "channels": 32,
@@ -7266,6 +7751,171 @@
      "at": 50,
      "expect": [
       "counts sub_refreshes=0 sub_refreshes_limited=0 occupancy_refused=2"
+     ]
+    }
+   ],
+   "settings": {
+    "occupancy_max_permille": 700
+   }
+  },
+  {
+   "name": "occupancy_watch_leg_not_counted",
+   "note": "a watch leg's carrier is not one a claim would use (watch legs get no frames): a busy GFSK carrier with only a watch leg on the channel admits the claim (v1.6, choice 34)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108030225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "occupancy",
+     "carrier": "gfsk",
+     "permille": 900,
+     "at": 5,
+     "expect": []
+    },
+    {
+     "do": "admit",
+     "leg": 0,
+     "hex": "010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 10,
+     "expect": [
+      "admit ok"
+     ]
+    },
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 10,
+     "expect": [
+      "note 25b82b0a pending 07ca745cc0b95e8d669eeef84484943b/1",
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+     ]
+    },
+    {
+     "do": "tick",
+     "stall_ms": 0,
+     "at": 10,
+     "expect": [
+      "note 25b82b0a grant 07ca745cc0b95e8d669eeef84484943b/1",
+      "send c0 010325b82b0a84e46f3f00000001501e01f3244ff5",
+      "send c1 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c1 010725b82b0a84e46f3f000000010400501e",
+      "send c2 010225b82b0a84e46f3f00000001000000012c0f8f5c68dd8c65eb579459abf0555f040000000000fbe1c8c20ca62d7ef1b0d7a1ee29a220fa70d561d11aafae54d3c2fda324882e3560529a034f71fd56e97b8709675da97cd6843fcbddedd991d824b2ece9784300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "send c2 010725b82b0a84e46f3f000000010400501e"
+     ]
+    },
+    {
+     "do": "counts",
+     "at": 10,
+     "expect": [
+      "counts sub_refreshes=0 sub_refreshes_limited=0 occupancy_refused=0"
+     ]
+    }
+   ],
+   "settings": {
+    "occupancy_max_permille": 700
+   }
+  },
+  {
+   "name": "occupancy_claimer_off_voice",
+   "note": "the claimer's own leg's carrier counts even when that leg is not subscribed to the channel as voice: a claimer watching the channel on a busy GFSK carrier is refused, though every voice leg on the channel is on an idle carrier (v1.6, choice 34)",
+   "relay_hash": "eabc70342a26f6421137652712c4cff2",
+   "limits": {
+    "channels": 32,
+    "legs": 8,
+    "peers": 4,
+    "spurts": 4,
+    "dedup": 128,
+    "talkers": 64
+   },
+   "talk_limit_s": 30,
+   "steps": [
+    {
+     "do": "client",
+     "leg": 0,
+     "hex": "0108010125b82b0a84e46f3f01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 1,
+     "hex": "0108010125b82b0af3244ff501",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108010225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "client",
+     "leg": 2,
+     "hex": "0108030225b82b0a0e281671028ada1620d1cfbb2b01",
+     "at": 0,
+     "expect": []
+    },
+    {
+     "do": "occupancy",
+     "carrier": "gfsk",
+     "permille": 900,
+     "at": 5,
+     "expect": []
+    },
+    {
+     "do": "admit",
+     "leg": 2,
+     "hex": "010225b82b0a0e2816710000000100000001dbf4612a5fdfa4ca3e251f5439a59400040000000000b5b1bc80add7e2735aaa8d4591bebe2a6cbc06103cfc3966c4ec5cff5d36b3da271490a93fbfd50b6ffd001680efede650ae77d0e025a6f86295012d2243484b00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+     "at": 10,
+     "expect": [
+      "admit no",
+      "send c2 010425b82b0a0e281671000000010200000000000000000000"
+     ]
+    },
+    {
+     "do": "counts",
+     "at": 10,
+     "expect": [
+      "counts sub_refreshes=0 sub_refreshes_limited=0 occupancy_refused=1"
      ]
     }
    ],
