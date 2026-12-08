@@ -78,7 +78,7 @@ TYPES = {1: "frame", 2: "claim", 3: "grant", 4: "busy", 5: "yield",
 TYPE_CODES = {v: k for k, v in TYPES.items()}
 TIERS = {1: "commander", 2: "deputy", 3: "leader", 4: "member", 5: "observer"}
 TIER_CODES = {v: k for k, v in TIERS.items()}
-PROFILES = {0x10: "ulbw", 0x20: "vlbw", 0x30: "lbw", 0x40: "mq", 0x50: "hq"}
+PROFILES = {0x10: "ulbw", 0x20: "vlbw", 0x30: "lbw", 0x40: "mq", 0x50: "hq", 0x80: "ll"}  # 0x80: LXST LL (Opus, 20 ms), experimental
 PROFILE_CODES = {v: k for k, v in PROFILES.items()}
 # Codec2 payloads (spec "Codec payloads"): per profile, the Codec2 frame time in ms, the
 # Codec2 frames one FRAME carries, and the bytes libcodec2 gives per Codec2 frame

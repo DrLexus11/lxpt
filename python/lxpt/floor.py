@@ -139,7 +139,7 @@ def lost_ms_for(stall_ms):
 
 
 # Frame time per profile code (LXST's): ULBW, VLBW, LBW, MQ, HQ.
-_FRAME_MS = {0x10: 400, 0x20: 320, 0x30: 200, 0x40: 60, 0x50: 60}
+_FRAME_MS = {0x10: 400, 0x20: 320, 0x30: 200, 0x40: 60, 0x50: 60, 0x80: 20}  # 0x80 LL: experimental
 
 
 def frame_ms(profile):
